@@ -1,12 +1,14 @@
+import type { PeerProjection } from '../world/engine';
 import type { PlayerMode, ResidentProjection } from '../world/types';
 
 interface WorldLabelsOverlayProps {
   projections: ResidentProjection[];
+  peerProjections?: PeerProjection[];
   playerMode: PlayerMode;
   onSelect: (id: string) => void;
 }
 
-export function WorldLabelsOverlay({ projections, playerMode, onSelect }: WorldLabelsOverlayProps) {
+export function WorldLabelsOverlay({ projections, peerProjections = [], playerMode, onSelect }: WorldLabelsOverlayProps) {
   return (
     <div className="fixed inset-0 z-10 pointer-events-none overflow-hidden" dir="rtl">
       {projections.map((p) => {
@@ -55,6 +57,37 @@ export function WorldLabelsOverlay({ projections, playerMode, onSelect }: WorldL
                 <span className="text-[10px] font-semibold opacity-90">· گفتگو</span>
               )}
             </button>
+          </div>
+        );
+      })}
+
+      {peerProjections.map((peer) => {
+        if (!peer.visible || peer.y < 96) return null;
+        const padX = peer.speech ? 108 : 52;
+        const safeLeft = Math.max(padX, Math.min(window.innerWidth - padX, peer.x));
+        return (
+          <div
+            key={`peer-${peer.id}`}
+            className="absolute -translate-x-1/2 -translate-y-full pointer-events-none flex flex-col items-center"
+            style={{
+              left: `${safeLeft}px`,
+              top: `${peer.y}px`,
+              willChange: 'transform',
+            }}
+          >
+            {peer.speech && (
+              <div className="mb-1.5 min-w-[120px] max-w-[200px] w-max rounded-xl bg-[#dff9ee] text-[#113125] border border-[#2f8465]/40 px-2.5 py-1 text-[11px] font-medium leading-snug shadow-md text-right">
+                {peer.speech}
+              </div>
+            )}
+            <div className="flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-0.5 text-[11px] font-bold bg-[#123328] text-[#9df3cf] border border-[#44c995]/70 shadow-sm">
+              <span
+                className="h-2 w-2 rounded-full shrink-0"
+                style={{ backgroundColor: peer.shirt || '#5ee7b7' }}
+              />
+              <span>{peer.name}</span>
+              <span className="text-[9px] opacity-80">دوست</span>
+            </div>
           </div>
         );
       })}

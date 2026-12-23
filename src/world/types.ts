@@ -195,6 +195,50 @@ export interface Resident {
   lastThoughtAt: number;
 }
 
+export interface ShopProduct {
+  id: string;
+  name: string;
+  description: string;
+  kind: InventoryItem['kind'];
+  basePrice: number;
+  stock: number;
+  maxStock: number;
+}
+
+export type SupplyStatus = 'normal' | 'scarce' | 'surplus';
+
+export interface TownShop {
+  id: string;
+  locationId: LocationId;
+  name: string;
+  ownerId: string;
+  ownerName: string;
+  supply: SupplyStatus;
+  priceMultiplier: number; // e.g. 0.85 surplus, 1.0 normal, 1.45 scarce
+  reason?: string;
+  products: ShopProduct[];
+}
+
+export interface PlayerStallItem {
+  id: string;
+  name: string;
+  description: string;
+  kind: InventoryItem['kind'];
+  price: number;
+  listedDay: number;
+}
+
+export interface RemotePeer {
+  id: string;
+  name: string;
+  shirt: string;
+  x: number;
+  z: number;
+  heading: number;
+  interiorId?: LocationId | null;
+  lastChat?: string;
+}
+
 export interface PlayerAvatar {
   name: string;
   job: string;
@@ -210,6 +254,7 @@ export interface PlayerAvatar {
   targetZ: number | null;
   visibleInWorld: boolean;
   auraHidden: boolean; // Always hidden in human mode; toggleable in god mode
+  money?: number;
   inventory?: InventoryItem[];
 }
 
@@ -233,7 +278,7 @@ export interface WorldLogEntry {
   id: string;
   day: number;
   timeMinutes: number;
-  type: 'thought' | 'conversation' | 'player_chat' | 'event' | 'miracle' | 'god_edit' | 'reveal' | 'rumor' | 'conflict' | 'group';
+  type: 'thought' | 'conversation' | 'player_chat' | 'event' | 'miracle' | 'god_edit' | 'reveal' | 'rumor' | 'conflict' | 'group' | 'trade';
   actorName: string;
   secondaryName?: string;
   text: string;
@@ -252,6 +297,8 @@ export interface WorldState {
   activeGuide?: ActiveGuide | null;
   rumors?: SocialRumor[];
   groups?: SocialGroup[];
+  shops?: TownShop[];
+  playerStall?: PlayerStallItem[];
 }
 
 export interface ChatApiRequest {

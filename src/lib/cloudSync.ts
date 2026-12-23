@@ -64,7 +64,10 @@ export function computeWorldSyncHash(world: WorldState): string {
     s.freezeAllResidents ? 1 : 0,
     world.player.name,
     world.player.job,
+    world.player.money ?? 650,
     world.player.inventory?.length ?? 0,
+    world.shops?.map((sh) => `${sh.id}:${sh.supply}:${sh.products.map((p) => p.stock).join(',')}`).join(';') ?? '',
+    world.playerStall?.map((st) => `${st.id}:${st.price}`).join(',') ?? '',
     world.rumors?.length ?? 0,
     world.groups?.length ?? 0,
     world.logs.length,
@@ -130,6 +133,7 @@ function buildWorldPayload(ownerId: string, world: WorldState) {
     targetZ: null,
     visibleInWorld: Boolean(world.player.visibleInWorld),
     auraHidden: Boolean(world.player.auraHidden),
+    money: typeof world.player.money === 'number' && Number.isFinite(world.player.money) ? Math.max(0, Math.round(world.player.money)) : 650,
     inventory: Array.isArray(world.player.inventory)
       ? world.player.inventory.slice(0, 16).map((it) =>
           stripUndefined({
@@ -161,6 +165,34 @@ function buildWorldPayload(ownerId: string, world: WorldState) {
         })
       )
     : [];
+  const safeShops = Array.isArray(world.shops)
+    ? world.shops.slice(0, 10).map((sh) =>
+        stripUndefined({
+          ...sh,
+          name: clampString(sh.name, 60),
+          ownerName: clampString(sh.ownerName, 60),
+          reason: sh.reason ? clampString(sh.reason, 200) : undefined,
+          products: Array.isArray(sh.products)
+            ? sh.products.slice(0, 12).map((p) =>
+                stripUndefined({
+                  ...p,
+                  name: clampString(p.name, 60),
+                  description: clampString(p.description, 160),
+                })
+              )
+            : [],
+        })
+      )
+    : [];
+  const safeStall = Array.isArray(world.playerStall)
+    ? world.playerStall.slice(0, 16).map((st) =>
+        stripUndefined({
+          ...st,
+          name: clampString(st.name, 60),
+          description: clampString(st.description, 160),
+        })
+      )
+    : [];
 
   return {
     ownerId,
@@ -176,6 +208,8 @@ function buildWorldPayload(ownerId: string, world: WorldState) {
     logs: safeLogs,
     rumors: safeRumors,
     groups: safeGroups,
+    shops: safeShops,
+    playerStall: safeStall,
   };
 }
 
@@ -204,6 +238,8 @@ function docToWorldState(data: Record<string, unknown>): { world: WorldState; up
     recentEvents: Array.isArray(data.recentEvents) ? (data.recentEvents as string[]) : [],
     rumors: Array.isArray(data.rumors) ? (data.rumors as WorldState['rumors']) : [],
     groups: Array.isArray(data.groups) ? (data.groups as WorldState['groups']) : [],
+    ...(Array.isArray(data.shops) && data.shops.length > 0 ? { shops: data.shops as WorldState['shops'] } : {}),
+    ...(Array.isArray(data.playerStall) ? { playerStall: data.playerStall as WorldState['playerStall'] } : {}),
   };
   return { world, updatedAtMs };
 }

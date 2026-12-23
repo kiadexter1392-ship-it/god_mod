@@ -82,6 +82,8 @@ service cloud.firestore {
         (data.logs.size() == 0 || data.logs[0] is map) &&
         (!('rumors' in data) || (data.rumors is list && data.rumors.size() <= 20)) &&
         (!('groups' in data) || (data.groups is list && data.groups.size() <= 12)) &&
+        (!('shops' in data) || (data.shops is list && data.shops.size() <= 10)) &&
+        (!('playerStall' in data) || (data.playerStall is list && data.playerStall.size() <= 16)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -146,7 +148,7 @@ service cloud.firestore {
         incoming().keys().hasOnly([
           'ownerId', 'schemaVersion', 'townName', 'day', 'timeMinutes',
           'residentCount', 'settings', 'player', 'recentEvents',
-          'residents', 'logs', 'rumors', 'groups', 'createdAt', 'updatedAt'
+          'residents', 'logs', 'rumors', 'groups', 'shops', 'playerStall', 'createdAt', 'updatedAt'
         ]) &&
         isValidWorldSnapshot(incoming(), userId) &&
         incoming().createdAt == request.time &&
@@ -162,7 +164,7 @@ service cloud.firestore {
         (
           incoming().diff(existing()).affectedKeys().hasOnly([
             'schemaVersion', 'townName', 'day', 'timeMinutes', 'residentCount',
-            'settings', 'player', 'recentEvents', 'residents', 'logs', 'rumors', 'groups', 'updatedAt'
+            'settings', 'player', 'recentEvents', 'residents', 'logs', 'rumors', 'groups', 'shops', 'playerStall', 'updatedAt'
           ])
         );
 

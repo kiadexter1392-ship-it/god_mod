@@ -13,13 +13,20 @@ import {
 export interface HumanoidRig {
   root: THREE.Group;
   body: THREE.Group;
+  headGroup: THREE.Group;
   leftLeg: THREE.Mesh;
   rightLeg: THREE.Mesh;
   leftArm: THREE.Mesh;
   rightArm: THREE.Mesh;
+  leftEye: THREE.Mesh;
+  rightEye: THREE.Mesh;
+  leftBrow: THREE.Mesh;
+  rightBrow: THREE.Mesh;
+  mouth: THREE.Mesh;
   aura?: THREE.Mesh;
   selectionRing: THREE.Mesh;
   baseBobPhase: number;
+  blinkOffset: number;
 }
 
 export interface HumanoidAppearance {
@@ -154,19 +161,22 @@ export function createHumanoidRig(
   rightArm.add(rHand);
   body.add(rightArm);
 
-  // Head
+  // Head group (hidden cleanly in First-Person camera mode)
+  const headGroup = new THREE.Group();
+  body.add(headGroup);
+
   const head = new THREE.Mesh(new THREE.BoxGeometry(0.39, 0.39, 0.37), skinMat);
   head.position.y = 1.62;
   head.castShadow = isShadowEnabled;
-  body.add(head);
+  headGroup.add(head);
 
   // Clean hair cap
   const hairTop = new THREE.Mesh(new THREE.BoxGeometry(0.43, 0.14, 0.42), hairMat);
   hairTop.position.set(0, 1.81, -0.01);
-  body.add(hairTop);
+  headGroup.add(hairTop);
   const hairBack = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.28, 0.12), hairMat);
   hairBack.position.set(0, 1.66, -0.18);
-  body.add(hairBack);
+  headGroup.add(hairBack);
 
   // Role-specific props & silhouettes so every character is recognizable at a glance!
   if (roleHint.includes('باریستا') || roleHint.includes('کافه')) {
@@ -175,14 +185,14 @@ export function createHumanoidRig(
     body.add(apron);
     const bun = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 6), hairMat);
     bun.position.set(0, 1.76, -0.25);
-    body.add(bun);
+    headGroup.add(bun);
   } else if (roleHint.includes('نانوا')) {
     const apron = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.54, 0.04), stdMat('#f7f2e8', 0.9));
     apron.position.set(0, 0.86, 0.17);
     body.add(apron);
     const chefHat = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.24, 12), stdMat('#faf8f2', 0.9));
     chefHat.position.set(0, 1.97, 0);
-    body.add(chefHat);
+    headGroup.add(chefHat);
   } else if (roleHint.includes('پزشک') || roleHint.includes('درمانگاه')) {
     const coat = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.44, 0.33), stdMat('#f5f7f8', 0.78));
     coat.position.set(0, 0.68, 0);
@@ -203,16 +213,24 @@ export function createHumanoidRig(
     brim.position.set(0, 1.88, 0);
     const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.24, 0.18, 12), stdMat('#c7a059', 0.88));
     crown.position.set(0, 1.98, 0);
-    body.add(brim, crown);
+    headGroup.add(brim, crown);
   }
 
-  // Expressive eyes
+  // Expressive eyes, eyebrows, and animated mouth reacting to mood & talking
   const eyeMat = stdMat('#1c2026', 0.3, 0.1);
-  const leftEye = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.04), eyeMat);
-  leftEye.position.set(-0.09, 1.63, 0.18);
-  const rightEye = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.04), eyeMat);
-  rightEye.position.set(0.09, 1.63, 0.18);
-  body.add(leftEye, rightEye);
+  const leftEye = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.058, 0.036), eyeMat);
+  leftEye.position.set(-0.09, 1.64, 0.182);
+  const rightEye = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.058, 0.036), eyeMat);
+  rightEye.position.set(0.09, 1.64, 0.182);
+
+  const leftBrow = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.022, 0.028), hairMat);
+  leftBrow.position.set(-0.09, 1.705, 0.186);
+  const rightBrow = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.022, 0.028), hairMat);
+  rightBrow.position.set(0.09, 1.705, 0.186);
+
+  const mouth = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.026, 0.024), stdMat('#7a3b3b', 0.5, 0.05));
+  mouth.position.set(0, 1.525, 0.186);
+  headGroup.add(leftEye, rightEye, leftBrow, rightBrow, mouth);
 
   // Subtle golden halo in God mode (hidden in Human mode)
   let aura: THREE.Mesh | undefined;
@@ -233,13 +251,20 @@ export function createHumanoidRig(
   return {
     root,
     body,
+    headGroup,
     leftLeg,
     rightLeg,
     leftArm,
     rightArm,
+    leftEye,
+    rightEye,
+    leftBrow,
+    rightBrow,
+    mouth,
     aura,
     selectionRing,
     baseBobPhase: Math.random() * Math.PI * 2,
+    blinkOffset: Math.random() * 5,
   };
 }
 

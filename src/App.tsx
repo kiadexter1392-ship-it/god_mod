@@ -1,9 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { Backpack, Camera, DoorOpen, LogOut, Mic, Network, X } from 'lucide-react';
+import {
+  Backpack,
+  Camera,
+  DoorOpen,
+  Eye,
+  LogOut,
+  Mic,
+  Network,
+  Store,
+  Users,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import { BagAndAlbumModal } from './components/BagAndAlbumModal';
 import { CloudSyncButton, type SyncStatus } from './components/CloudSyncButton';
+import { CoopModal, type CoopChatMessage } from './components/CoopModal';
 import { GodPanel, type PanelTab } from './components/GodPanel';
+import { MarketModal } from './components/MarketModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ResidentDrawer } from './components/ResidentDrawer';
 import { VirtualJoystick } from './components/VirtualJoystick';
@@ -35,7 +50,19 @@ import {
   runAutonomousTick,
   sendChatToResident,
 } from './world/api';
-import { LivingWorldEngine } from './world/engine';
+import { TownAudioEngine } from './world/audio';
+import {
+  DEFAULT_PLAYER_MONEY,
+  RANDOM_TOWN_ODDITIES,
+  applyEventToEconomy,
+  buyFromShop,
+  createInitialShops,
+  listItemOnStall,
+  removeItemFromStall,
+  restockShopsForNewDay,
+  tryResidentBuyFromStall,
+} from './world/economy';
+import { LivingWorldEngine, type PeerProjection } from './world/engine';
 import { isEnterableLocation } from './world/interiors';
 import {
   addCapturedPhoto,
@@ -50,6 +77,7 @@ import {
   distance2D,
   findNearestResident,
   formatWorldClock,
+  isNightTime,
   isResidentAtTarget,
   pickNextAutonomousDestination,
   pushMemory,
@@ -69,6 +97,7 @@ import type {
   LocationId,
   PlayerAvatar,
   PlayerMode,
+  RemotePeer,
   Resident,
   ResidentProjection,
   WorldSettings,
@@ -104,6 +133,12 @@ function loadInitialWorld(): WorldState {
   if (!saved) return createInitialWorldState();
   return {
     ...saved,
+    player: {
+      ...saved.player,
+      money: typeof saved.player.money === 'number' ? saved.player.money : DEFAULT_PLAYER_MONEY,
+    },
+    shops: Array.isArray(saved.shops) && saved.shops.length > 0 ? saved.shops : createInitialShops(),
+    playerStall: Array.isArray(saved.playerStall) ? saved.playerStall : [],
     residents: saved.residents.map((r) => ({
       ...r,
       speed: r.speed < 3.5 ? Math.min(4.5, Math.max(3.6, r.speed * 1.75)) : r.speed,
@@ -132,12 +167,38 @@ export default function App() {
   const [cameraFlash, setCameraFlash] = useState<boolean>(false);
   const [recentPhoto, setRecentPhoto] = useState<CapturedPhoto | null>(null);
   const [projections, setProjections] = useState<ResidentProjection[]>([]);
+  const [peerProjections, setPeerProjections] = useState<PeerProjection[]>([]);
   const [chatBusy, setChatBusy] = useState<boolean>(false);
   const [tickBusy, setTickBusy] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [hasServerKey, setHasServerKey] = useState<boolean>(true);
   const [isTouchDevice, setIsTouchDevice] = useState<boolean>(false);
+
+  // Audio, First-Person Camera, Market/Stall, and Co-op Invite Room state
+  const audioRef = useRef<TownAudioEngine | null>(null);
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
+  const [cameraMode, setCameraMode] = useState<'third' | 'first'>('third');
+  const [marketOpen, setMarketOpen] = useState<boolean>(false);
+  const [marketInitialTab, setMarketInitialTab] = useState<'shops' | 'stall'>('shops');
+  const [coopOpen, setCoopOpen] = useState<boolean>(false);
+  const [coopRoomId, setCoopRoomId] = useState<string | null>(() => {
+    try {
+      const code = new URLSearchParams(window.location.search).get('room') ?? '';
+      const clean = code.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
+      return clean.length >= 3 ? clean : null;
+    } catch {
+      return null;
+    }
+  });
+  const [coopConnected, setCoopConnected] = useState<boolean>(false);
+  const [remotePeers, setRemotePeers] = useState<RemotePeer[]>([]);
+  const [coopMessages, setCoopMessages] = useState<CoopChatMessage[]>([]);
+  const coopWsRef = useRef<WebSocket | null>(null);
+  const coopSelfIdRef = useRef<string>(`p-${Math.random().toString(36).slice(2, 10)}`);
+  const peerChatTimersRef = useRef<Record<string, number>>({});
+  const lastDaySeenRef = useRef<number>(world.settings.day);
+
   const nextMoveAtRef = useRef<Record<string, number>>({});
   const lastGuideCalloutRef = useRef<number>(0);
   const arrivingGuideRef = useRef<boolean>(false);
@@ -366,6 +427,8 @@ export default function App() {
         worldRef.current.player.heading = heading;
       },
       onProjections: (items) => setProjections(items),
+      onPeerProjections: (items) => setPeerProjections(items),
+      onThunder: () => audioRef.current?.playThunder(),
     });
     engineRef.current = engine;
     return () => {
@@ -374,21 +437,205 @@ export default function App() {
     };
   }, []);
 
+  // Procedural ambient town audio engine lifecycle
+  useEffect(() => {
+    const audio = new TownAudioEngine();
+    audioRef.current = audio;
+    return () => {
+      audio.dispose();
+      audioRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    audioRef.current?.setEnabled(audioEnabled);
+  }, [audioEnabled]);
+
+  useEffect(() => {
+    audioRef.current?.updateState(
+      world.settings.weather,
+      Boolean(activeInterior),
+      isNightTime(world.settings)
+    );
+  }, [world.settings.weather, world.settings.timeMinutes, activeInterior]);
+
   // Sync latest React state into Three.js engine
   useEffect(() => {
     engineRef.current?.syncWorld(world, playerMode, selectedResidentId);
   }, [world, playerMode, selectedResidentId]);
+
+  useEffect(() => {
+    engineRef.current?.setCameraMode(cameraMode);
+  }, [cameraMode]);
+
+  useEffect(() => {
+    engineRef.current?.syncRemotePeers(remotePeers);
+  }, [remotePeers]);
 
   // Switch between BamShahr exterior and furnished 3D building interiors
   useEffect(() => {
     engineRef.current?.setActiveInterior(activeInterior);
   }, [activeInterior]);
 
+  // Real-time Co-op WebSocket room connection when ?room= is active
+  const sendCoopPatch = useCallback((patch: Record<string, unknown>) => {
+    const ws = coopWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'world:patch', patch }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!coopRoomId) {
+      setCoopConnected(false);
+      setRemotePeers([]);
+      setPeerProjections([]);
+      return;
+    }
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/api/coop`);
+    coopWsRef.current = ws;
+
+    ws.onopen = () => {
+      const snap = worldRef.current;
+      ws.send(
+        JSON.stringify({
+          type: 'join',
+          roomId: coopRoomId,
+          peerId: coopSelfIdRef.current,
+          name: snap.player.name || 'دوست بام‌شهر',
+          shirt: snap.player.shirt || '#3c8bd4',
+          x: snap.player.x,
+          z: snap.player.z,
+          heading: snap.player.heading,
+          interiorId: null,
+        })
+      );
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+        if (msg.type === 'coop:welcome') {
+          setCoopConnected(true);
+          const peers = Array.isArray(msg.peers) ? (msg.peers as RemotePeer[]) : [];
+          setRemotePeers(peers);
+          const chatList = Array.isArray(msg.chat) ? msg.chat : [];
+          setCoopMessages(
+            chatList.map((c: Record<string, unknown>) => ({
+              id: String(c.id ?? Date.now()),
+              senderName: String(c.senderName ?? 'دوست'),
+              text: String(c.text ?? ''),
+              isSelf: c.senderId === coopSelfIdRef.current,
+              ts: Number(c.ts ?? Date.now()),
+            }))
+          );
+          if (msg.sharedPatch && typeof msg.sharedPatch === 'object') {
+            const sp = msg.sharedPatch as Record<string, unknown>;
+            if (Object.keys(sp).length > 0) {
+              setWorld((prev) => ({
+                ...prev,
+                ...(sp.settings ? { settings: { ...prev.settings, ...(sp.settings as Partial<WorldSettings>) } } : {}),
+                ...(Array.isArray(sp.recentEvents) ? { recentEvents: sp.recentEvents as string[] } : {}),
+                ...(Array.isArray(sp.rumors) ? { rumors: sp.rumors as WorldState['rumors'] } : {}),
+                ...(Array.isArray(sp.shops) ? { shops: sp.shops as WorldState['shops'] } : {}),
+                ...(Array.isArray(sp.playerStall) ? { playerStall: sp.playerStall as WorldState['playerStall'] } : {}),
+              }));
+            }
+          }
+          showToast(`به اتاق مشترک ${coopRoomId} متصل شدید.`);
+        } else if (msg.type === 'user:joined' && msg.peer) {
+          const p = msg.peer as RemotePeer;
+          setRemotePeers((prev) => [...prev.filter((x) => x.id !== p.id), p]);
+          showToast(`${p.name} وارد شهر شد!`);
+        } else if (msg.type === 'user:moved') {
+          const id = String(msg.id ?? '');
+          setRemotePeers((prev) =>
+            prev.map((p) =>
+              p.id === id
+                ? {
+                    ...p,
+                    x: Number(msg.x ?? p.x),
+                    z: Number(msg.z ?? p.z),
+                    heading: Number(msg.heading ?? p.heading),
+                    interiorId: (msg.interiorId as LocationId | null) ?? null,
+                  }
+                : p
+            )
+          );
+        } else if (msg.type === 'user:left') {
+          const id = String(msg.id ?? '');
+          setRemotePeers((prev) => prev.filter((p) => p.id !== id));
+        } else if (msg.type === 'coop:chat' && msg.message) {
+          const c = msg.message as Record<string, unknown>;
+          const senderId = String(c.senderId ?? '');
+          const text = String(c.text ?? '');
+          setCoopMessages((prev) => [
+            ...prev.slice(-39),
+            {
+              id: String(c.id ?? Date.now()),
+              senderName: String(c.senderName ?? 'دوست'),
+              text,
+              isSelf: senderId === coopSelfIdRef.current,
+              ts: Number(c.ts ?? Date.now()),
+            },
+          ]);
+          if (senderId && senderId !== coopSelfIdRef.current) {
+            setRemotePeers((prev) => prev.map((p) => (p.id === senderId ? { ...p, lastChat: text } : p)));
+            if (peerChatTimersRef.current[senderId]) {
+              window.clearTimeout(peerChatTimersRef.current[senderId]);
+            }
+            peerChatTimersRef.current[senderId] = window.setTimeout(() => {
+              setRemotePeers((prev) => prev.map((p) => (p.id === senderId ? { ...p, lastChat: '' } : p)));
+            }, 6000);
+          }
+        } else if (msg.type === 'world:patch' && msg.patch && typeof msg.patch === 'object') {
+          const sp = msg.patch as Record<string, unknown>;
+          setWorld((prev) => ({
+            ...prev,
+            ...(sp.settings ? { settings: { ...prev.settings, ...(sp.settings as Partial<WorldSettings>) } } : {}),
+            ...(Array.isArray(sp.recentEvents) ? { recentEvents: sp.recentEvents as string[] } : {}),
+            ...(Array.isArray(sp.rumors) ? { rumors: sp.rumors as WorldState['rumors'] } : {}),
+            ...(Array.isArray(sp.shops) ? { shops: sp.shops as WorldState['shops'] } : {}),
+            ...(Array.isArray(sp.playerStall) ? { playerStall: sp.playerStall as WorldState['playerStall'] } : {}),
+          }));
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+
+    ws.onclose = () => {
+      setCoopConnected(false);
+    };
+
+    const moveTimer = window.setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const p = worldRef.current.player;
+      ws.send(
+        JSON.stringify({
+          type: 'move',
+          x: p.x,
+          z: p.z,
+          heading: p.heading,
+          interiorId: activeInterior,
+        })
+      );
+    }, 110);
+
+    return () => {
+      window.clearInterval(moveTimer);
+      ws.close();
+      coopWsRef.current = null;
+    };
+  }, [coopRoomId, activeInterior, showToast]);
+
   // Cleanup any queued multi-turn dialogue playback timers on unmount
   useEffect(() => {
     return () => {
       for (const t of dialogueTimersRef.current) window.clearTimeout(t);
       dialogueTimersRef.current = [];
+      for (const t of Object.values(peerChatTimersRef.current)) window.clearTimeout(t);
     };
   }, []);
 
@@ -522,7 +769,44 @@ export default function App() {
           return current;
         });
 
-        return { ...prev, settings: nextSettings, residents: nextResidents, activeGuide: nextGuide };
+        let nextShops = prev.shops;
+        let nextRumors = prev.rumors ?? [];
+        let nextLogs = prev.logs;
+        if (nextSettings.day > lastDaySeenRef.current) {
+          lastDaySeenRef.current = nextSettings.day;
+          nextShops = restockShopsForNewDay(prev.shops, nextSettings.weather);
+          if (Math.random() < 0.42 && prev.residents.length > 0) {
+            const oddity = RANDOM_TOWN_ODDITIES[Math.floor(Math.random() * RANDOM_TOWN_ODDITIES.length)];
+            const witness = prev.residents[Math.floor(Math.random() * prev.residents.length)];
+            nextRumors = addOrMergeRumor(nextRumors, {
+              text: oddity,
+              originName: witness.name,
+              kind: 'secret',
+              credibility: 68,
+              intensity: 6,
+              knownBy: [witness.id],
+              day: nextSettings.day,
+              timeMinutes: nextSettings.timeMinutes,
+            });
+            nextLogs = appendLog(nextLogs, {
+              day: nextSettings.day,
+              timeMinutes: nextSettings.timeMinutes,
+              type: 'rumor',
+              actorName: witness.name,
+              text: `اتفاق عجیب صبحگاهی: ${oddity}`,
+            });
+          }
+        }
+
+        return {
+          ...prev,
+          settings: nextSettings,
+          residents: nextResidents,
+          activeGuide: nextGuide,
+          shops: nextShops,
+          rumors: nextRumors,
+          logs: nextLogs,
+        };
       });
 
       if (arrivedGuide && !arrivingGuideRef.current) {
@@ -892,9 +1176,11 @@ export default function App() {
           })
         : prev.logs;
       const nextEvents = logText ? [...prev.recentEvents.slice(-5), logText] : prev.recentEvents;
-      return { ...prev, settings: nextSettings, logs: nextLogs, recentEvents: nextEvents };
+      const nextWorld = { ...prev, settings: nextSettings, logs: nextLogs, recentEvents: nextEvents };
+      sendCoopPatch({ settings: nextSettings, recentEvents: nextEvents });
+      return nextWorld;
     });
-  }, []);
+  }, [sendCoopPatch]);
 
   const handleUpdatePlayer = useCallback((patch: Partial<PlayerAvatar>) => {
     setWorld((prev) => ({ ...prev, player: { ...prev.player, ...patch } }));
@@ -1157,11 +1443,15 @@ export default function App() {
           if (!delta) return { summary: 'تراکنشی انجام نشد.' };
           setWorld((prev) => ({
             ...prev,
+            player: {
+              ...prev.player,
+              money: Math.max(0, (prev.player.money ?? DEFAULT_PLAYER_MONEY) + delta),
+            },
             residents: prev.residents.map((rr) =>
               rr.id === res.id ? { ...rr, money: Math.max(0, rr.money - delta) } : rr
             ),
           }));
-          const label = delta > 0 ? `${delta}$ به شما پرداخت شد` : `${Math.abs(delta)}$ بابت معامله پرداختید`;
+          const label = delta > 0 ? `${delta} سکه به شما پرداخت شد` : `${Math.abs(delta)} سکه بابت معامله پرداختید`;
           showToast(label);
           return { label, summary: label };
         }
@@ -1524,12 +1814,17 @@ export default function App() {
             timeMinutes: time,
           });
 
+          const nextShops = applyEventToEconomy(prev.shops, text, prev.settings.weather);
+          const nextEvents = [...prev.recentEvents.slice(-5), text];
+          sendCoopPatch({ recentEvents: nextEvents, rumors: nextRumors, shops: nextShops });
+
           return {
             ...prev,
             residents: nextResidents,
             logs: nextLogs,
             rumors: nextRumors,
-            recentEvents: [...prev.recentEvents.slice(-5), text],
+            shops: nextShops,
+            recentEvents: nextEvents,
           };
         });
 
@@ -1810,6 +2105,90 @@ export default function App() {
     engineRef.current?.setJoystickVector(vec.x, vec.y);
   }, []);
 
+  // Periodic stall sales: autonomous residents buy player-listed items
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if ((worldRef.current.playerStall?.length ?? 0) === 0) return;
+      const outcome = tryResidentBuyFromStall(worldRef.current);
+      if (outcome.buyerName && outcome.itemName) {
+        setWorld(outcome.world);
+        sendCoopPatch({ playerStall: outcome.world.playerStall });
+        showToast(`${outcome.buyerName} «${outcome.itemName}» را به قیمت ${outcome.price} سکه از غرفه شما خرید!`);
+      }
+    }, 18000);
+    return () => window.clearInterval(id);
+  }, [sendCoopPatch, showToast]);
+
+  const handleBuyFromShop = useCallback(
+    (shopId: string, productId: string) => {
+      const outcome = buyFromShop(worldRef.current, shopId, productId);
+      if (!outcome.ok) {
+        showToast(outcome.error);
+        return;
+      }
+      setWorld(outcome.world);
+      sendCoopPatch({ shops: outcome.world.shops });
+      showToast(`«${outcome.itemName}» به قیمت ${outcome.price} سکه خریداری شد.`);
+    },
+    [sendCoopPatch, showToast]
+  );
+
+  const handleListStallItem = useCallback(
+    (item: InventoryItem, price: number) => {
+      const next = listItemOnStall(worldRef.current, item, price);
+      setWorld(next);
+      sendCoopPatch({ playerStall: next.playerStall });
+      showToast(`«${item.name}» در غرفه شما گذاشته شد.`);
+    },
+    [sendCoopPatch, showToast]
+  );
+
+  const handleRemoveStallItem = useCallback(
+    (stallItemId: string) => {
+      const next = removeItemFromStall(worldRef.current, stallItemId);
+      setWorld(next);
+      sendCoopPatch({ playerStall: next.playerStall });
+      showToast('کالا به کوله‌پشتی بازگردانده شد.');
+    },
+    [sendCoopPatch, showToast]
+  );
+
+  const handleCreateOrJoinRoom = useCallback(
+    (roomId: string) => {
+      const clean = roomId.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
+      if (clean.length < 3) return;
+      setCoopRoomId(clean);
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('room', clean);
+        window.history.replaceState({}, '', url.toString());
+      } catch {
+        // Ignore history restrictions
+      }
+    },
+    []
+  );
+
+  const handleLeaveRoom = useCallback(() => {
+    setCoopRoomId(null);
+    setCoopMessages([]);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('room');
+      window.history.replaceState({}, '', url.toString());
+    } catch {
+      // Ignore history restrictions
+    }
+    showToast('از اتاق مشترک خارج شدید.');
+  }, [showToast]);
+
+  const handleSendCoopChat = useCallback((text: string) => {
+    const ws = coopWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'chat', text }));
+    }
+  }, []);
+
   const selectedResident = world.residents.find((r) => r.id === selectedResidentId) ?? null;
   const nearestResident =
     playerMode === 'human'
@@ -1839,6 +2218,7 @@ export default function App() {
       {/* Semantic Overhead Name Tags & Live Speech Bubbles */}
       <WorldLabelsOverlay
         projections={projections}
+        peerProjections={peerProjections}
         playerMode={playerMode}
         onSelect={(id) => {
           setSelectedResidentId(id);
@@ -2050,6 +2430,75 @@ export default function App() {
         </button>
       )}
 
+      {/* Compact Side Utility Pills (Audio, Market, Co-op, 1P Camera) */}
+      {!godPanelOpen && !selectedResident && (
+        <div className="fixed top-[56px] sm:top-[72px] left-2 sm:left-4 z-20 flex flex-col items-start gap-1.5 pointer-events-auto">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setAudioEnabled((v) => !v)}
+              title={audioEnabled ? 'قطع صدای محیط شهر' : 'فعال‌سازی صدای محیط شهر'}
+              aria-label={audioEnabled ? 'قطع صدای محیط شهر' : 'فعال‌سازی صدای محیط شهر'}
+              className={`cursor-pointer h-8 w-8 sm:h-9 sm:w-9 rounded-xl border flex items-center justify-center shadow-md ${
+                audioEnabled
+                  ? 'bg-[#173a31] border-[#44c995]/70 text-[#9cf0ce]'
+                  : 'bg-[#131a23]/92 border-[#2f3d52] text-[#9fb0c4] hover:text-white'
+              }`}
+            >
+              {audioEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMarketInitialTab('shops');
+                setMarketOpen(true);
+              }}
+              title="بازار و غرفه"
+              className="cursor-pointer h-8 sm:h-9 px-2.5 rounded-xl bg-[#131a23]/92 hover:bg-[#1d2735] border border-[#e0a84b]/55 text-[#f7d88b] text-[11px] font-bold flex items-center gap-1 shadow-md"
+            >
+              <Store className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">بازار</span>
+              <span dir="ltr" className="font-mono-num text-[10px]">
+                {world.player.money ?? DEFAULT_PLAYER_MONEY}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCoopOpen(true)}
+              title="دعوت دوستان"
+              className={`cursor-pointer h-8 sm:h-9 px-2.5 rounded-xl border text-[11px] font-bold flex items-center gap-1 shadow-md ${
+                coopConnected
+                  ? 'bg-[#153126] border-[#44c995]/75 text-[#9df3cf]'
+                  : 'bg-[#131a23]/92 hover:bg-[#1d2735] border-[#32516b] text-[#9fd4ff]'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{coopConnected ? `آنلاین (${remotePeers.length + 1})` : 'دعوت'}</span>
+              {coopConnected && (
+                <span dir="ltr" className="sm:hidden font-mono-num text-[10px]">{remotePeers.length + 1}</span>
+              )}
+            </button>
+          </div>
+          {playerMode === 'human' && (
+            <button
+              type="button"
+              onClick={() => {
+                setCameraMode((m) => (m === 'third' ? 'first' : 'third'));
+                showToast(cameraMode === 'third' ? 'دوربین اول‌شخص فعال شد؛ صفحه را بکشید تا اطراف را ببینید.' : 'دوربین سوم‌شخص فعال شد.');
+              }}
+              className={`cursor-pointer h-8 px-2.5 rounded-xl border text-[11px] font-bold flex items-center gap-1 shadow-md ${
+                cameraMode === 'first'
+                  ? 'bg-[#2f8465] border-[#7df0be]/70 text-white'
+                  : 'bg-[#131a23]/92 border-[#344256] text-[#d6e0ea]'
+              }`}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              <span>{cameraMode === 'first' ? 'سوم‌شخص' : 'اول‌شخص'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Bottom Dock (when drawers are closed) */}
       {!godPanelOpen && !selectedResident && (
         <>
@@ -2139,7 +2588,9 @@ export default function App() {
                   </>
                 ) : (
                   <div className="hidden sm:block rounded-xl bg-[#131a23]/86 border border-[#2c3849] px-3.5 py-2 text-xs text-[#cfd8e3]">
-                    با جویستیک، کلیدهای WASD یا کلیک روی زمین حرکت کنید
+                    {cameraMode === 'first'
+                      ? 'با جویستیک/WASD حرکت کنید و صفحه را برای چرخش دوربین بکشید'
+                      : 'با جویستیک، کلیدهای WASD یا کلیک روی زمین حرکت کنید'}
                   </div>
                 )}
               </div>
@@ -2221,6 +2672,39 @@ export default function App() {
           onGiveItem={handleGiveItem}
           onDeletePhoto={handleDeletePhoto}
           onClose={() => setBagOpen(false)}
+        />
+      )}
+
+      {/* Dynamic Market & Player Stall Modal */}
+      {marketOpen && (
+        <MarketModal
+          shops={world.shops ?? createInitialShops()}
+          playerStall={world.playerStall ?? []}
+          inventory={world.player.inventory ?? []}
+          playerMoney={world.player.money ?? DEFAULT_PLAYER_MONEY}
+          weather={world.settings.weather}
+          season={world.settings.season}
+          nearbyLocationId={activeInterior ?? nearbyEnterableLocation?.id ?? null}
+          initialTab={marketInitialTab}
+          onBuy={handleBuyFromShop}
+          onListItem={handleListStallItem}
+          onRemoveStallItem={handleRemoveStallItem}
+          onClose={() => setMarketOpen(false)}
+        />
+      )}
+
+      {/* Shared Multiplayer Invite-Link Modal */}
+      {coopOpen && (
+        <CoopModal
+          roomId={coopRoomId}
+          connected={coopConnected}
+          peers={remotePeers}
+          messages={coopMessages}
+          playerName={world.player.name || 'شما'}
+          onCreateOrJoinRoom={handleCreateOrJoinRoom}
+          onLeaveRoom={handleLeaveRoom}
+          onSendChat={handleSendCoopChat}
+          onClose={() => setCoopOpen(false)}
         />
       )}
     </main>

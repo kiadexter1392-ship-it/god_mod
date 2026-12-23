@@ -1,3 +1,4 @@
+import { DEFAULT_PLAYER_MONEY, createInitialShops } from './economy.ts';
 import type { GravityMode, LocationId, SeasonType, WeatherType, WorldLocation, WorldState } from './types';
 
 export const WORLD_STORAGE_KEY = 'bamshahr-living-world-v1';
@@ -154,6 +155,7 @@ export function createInitialWorldState(): WorldState {
       targetZ: null,
       visibleInWorld: true,
       auraHidden: false,
+      money: DEFAULT_PLAYER_MONEY,
       inventory: [],
     },
     residents: [
@@ -607,5 +609,7 @@ export function createInitialWorldState(): WorldState {
         createdDay: 1,
       },
     ],
+    shops: createInitialShops(),
+    playerStall: [],
   };
 }

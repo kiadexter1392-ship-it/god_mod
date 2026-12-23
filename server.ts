@@ -1096,8 +1096,28 @@ ${existingNames ? `نام‌های فعلی (تکرار نکن): ${existingNames
 
   const server = http.createServer(app);
 
+  // Single upgrade router for both /api/live and /api/coop so WebSocket paths never collide
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+  const coopWss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+  server.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+    } catch {
+      return;
+    }
+    if (pathname === '/api/live') {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } else if (pathname === '/api/coop') {
+      coopWss.handleUpgrade(req, socket, head, (ws) => {
+        coopWss.emit('connection', ws, req);
+      });
+    }
+  });
+
   // Real-time In-Character Voice Conversations (gemini-4-live via Live API WebSocket)
-  const wss = new WebSocketServer({ server, path: '/api/live', perMessageDeflate: false });
   wss.on('connection', (clientWs) => {
     if (!process.env.GEMINI_API_KEY) {
       clientWs.send(JSON.stringify({ error: 'کلید API در Settings > Secrets تعریف نشده است.' }));
@@ -1339,6 +1359,192 @@ ${memories.length > 0 ? `خاطره‌های اخیر تو:\n- ${memories.join('
     };
     clientWs.on('close', cleanup);
     clientWs.on('error', cleanup);
+  });
+
+  // Shared Multiplayer Rooms via Invite Link (/api/coop)
+  interface CoopPeerConn {
+    id: string;
+    name: string;
+    shirt: string;
+    x: number;
+    z: number;
+    heading: number;
+    interiorId: string | null;
+    ws: import('ws').WebSocket;
+  }
+  interface CoopChatItem {
+    id: string;
+    senderId: string;
+    senderName: string;
+    text: string;
+    ts: number;
+  }
+  interface CoopRoom {
+    peers: Map<string, CoopPeerConn>;
+    sharedPatch: Record<string, unknown>;
+    chat: CoopChatItem[];
+  }
+  const coopRooms = new Map<string, CoopRoom>();
+  const ALLOWED_PATCH_KEYS = new Set(['settings', 'recentEvents', 'rumors', 'shops', 'playerStall']);
+
+  const sanitizeRoomId = (raw: unknown): string => {
+    if (typeof raw !== 'string') return '';
+    return raw.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
+  };
+
+  const broadcastToRoom = (room: CoopRoom, payload: Record<string, unknown>, excludeId?: string) => {
+    const encoded = JSON.stringify(payload);
+    for (const [id, peer] of room.peers.entries()) {
+      if (id === excludeId) continue;
+      if (peer.ws.readyState === 1) {
+        peer.ws.send(encoded);
+      }
+    }
+  };
+
+  const peerToPublic = (p: CoopPeerConn) => ({
+    id: p.id,
+    name: p.name,
+    shirt: p.shirt,
+    x: p.x,
+    z: p.z,
+    heading: p.heading,
+    interiorId: p.interiorId,
+  });
+
+  coopWss.on('connection', (clientWs) => {
+    let activeRoomId = '';
+    let activePeerId = '';
+
+    clientWs.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        const type = typeof msg.type === 'string' ? msg.type : '';
+
+        if (type === 'join') {
+          const roomId = sanitizeRoomId(msg.roomId);
+          if (roomId.length < 3) {
+            clientWs.send(JSON.stringify({ type: 'error', error: 'کد اتاق نامعتبر است.' }));
+            return;
+          }
+          if (!coopRooms.has(roomId)) {
+            if (coopRooms.size >= 60) {
+              const oldestKey = coopRooms.keys().next().value;
+              if (oldestKey) coopRooms.delete(oldestKey);
+            }
+            coopRooms.set(roomId, { peers: new Map(), sharedPatch: {}, chat: [] });
+          }
+          const room = coopRooms.get(roomId)!;
+          if (room.peers.size >= 12) {
+            clientWs.send(JSON.stringify({ type: 'error', error: 'ظرفیت اتاق پر شده است.' }));
+            return;
+          }
+
+          // Leave previous room if switching
+          if (activeRoomId && activePeerId) {
+            const oldRoom = coopRooms.get(activeRoomId);
+            if (oldRoom) {
+              oldRoom.peers.delete(activePeerId);
+              broadcastToRoom(oldRoom, { type: 'user:left', id: activePeerId });
+              if (oldRoom.peers.size === 0) coopRooms.delete(activeRoomId);
+            }
+          }
+
+          const peerId = sanitizeText(msg.peerId, 48).replace(/[^a-zA-Z0-9_-]/g, '') || `p-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const rawShirt = typeof msg.shirt === 'string' && /^#[0-9a-fA-F]{6}$/.test(msg.shirt) ? msg.shirt : '#3c8bd4';
+          const peer: CoopPeerConn = {
+            id: peerId,
+            name: sanitizeText(msg.name, 40) || 'دوست بام‌شهر',
+            shirt: rawShirt,
+            x: typeof msg.x === 'number' && Number.isFinite(msg.x) ? Math.max(-60, Math.min(60, msg.x)) : 0,
+            z: typeof msg.z === 'number' && Number.isFinite(msg.z) ? Math.max(-60, Math.min(60, msg.z)) : 6,
+            heading: typeof msg.heading === 'number' && Number.isFinite(msg.heading) ? msg.heading : 0,
+            interiorId: typeof msg.interiorId === 'string' && VALID_LOCATIONS.has(msg.interiorId) ? msg.interiorId : null,
+            ws: clientWs,
+          };
+
+          activeRoomId = roomId;
+          activePeerId = peerId;
+          const existingPeers = Array.from(room.peers.values()).map(peerToPublic);
+          room.peers.set(peerId, peer);
+
+          clientWs.send(
+            JSON.stringify({
+              type: 'coop:welcome',
+              roomId,
+              selfId: peerId,
+              peers: existingPeers,
+              sharedPatch: room.sharedPatch,
+              chat: room.chat.slice(-24),
+            })
+          );
+          broadcastToRoom(room, { type: 'user:joined', peer: peerToPublic(peer) }, peerId);
+          return;
+        }
+
+        if (!activeRoomId || !activePeerId) return;
+        const room = coopRooms.get(activeRoomId);
+        if (!room) return;
+        const self = room.peers.get(activePeerId);
+        if (!self) return;
+
+        if (type === 'move') {
+          if (typeof msg.x === 'number' && Number.isFinite(msg.x)) self.x = Math.max(-60, Math.min(60, msg.x));
+          if (typeof msg.z === 'number' && Number.isFinite(msg.z)) self.z = Math.max(-60, Math.min(60, msg.z));
+          if (typeof msg.heading === 'number' && Number.isFinite(msg.heading)) self.heading = msg.heading;
+          self.interiorId = typeof msg.interiorId === 'string' && VALID_LOCATIONS.has(msg.interiorId) ? msg.interiorId : null;
+          broadcastToRoom(
+            room,
+            { type: 'user:moved', id: activePeerId, x: self.x, z: self.z, heading: self.heading, interiorId: self.interiorId },
+            activePeerId
+          );
+          return;
+        }
+
+        if (type === 'chat') {
+          const text = sanitizeText(msg.text, 220);
+          if (!text) return;
+          const item: CoopChatItem = {
+            id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            senderId: activePeerId,
+            senderName: self.name,
+            text,
+            ts: Date.now(),
+          };
+          room.chat = [...room.chat.slice(-29), item];
+          broadcastToRoom(room, { type: 'coop:chat', message: item });
+          return;
+        }
+
+        if (type === 'world:patch' && msg.patch && typeof msg.patch === 'object') {
+          const rawPatch = msg.patch as Record<string, unknown>;
+          const cleanPatch: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(rawPatch)) {
+            if (!ALLOWED_PATCH_KEYS.has(k)) continue;
+            cleanPatch[k] = v;
+            room.sharedPatch[k] = v;
+          }
+          if (Object.keys(cleanPatch).length > 0) {
+            broadcastToRoom(room, { type: 'world:patch', patch: cleanPatch, senderId: activePeerId }, activePeerId);
+          }
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+
+    const leaveRoom = () => {
+      if (!activeRoomId || !activePeerId) return;
+      const room = coopRooms.get(activeRoomId);
+      if (!room) return;
+      room.peers.delete(activePeerId);
+      broadcastToRoom(room, { type: 'user:left', id: activePeerId });
+      if (room.peers.size === 0) coopRooms.delete(activeRoomId);
+      activeRoomId = '';
+      activePeerId = '';
+    };
+    clientWs.on('close', leaveRoom);
+    clientWs.on('error', leaveRoom);
   });
 
   server.listen(PORT, '0.0.0.0', () => {

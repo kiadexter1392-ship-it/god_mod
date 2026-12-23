@@ -17,13 +17,25 @@ import {
 } from './locomotion';
 import { clamp, distance2D, isNightTime } from './simulation';
 import { createMeadowTexture } from './textures';
-import type { LocationId, PlayerMode, Resident, ResidentProjection, WorldState } from './types';
+import type { LocationId, PlayerMode, RemotePeer, Resident, ResidentProjection, WorldState } from './types';
+
+export interface PeerProjection {
+  id: string;
+  name: string;
+  shirt: string;
+  x: number;
+  y: number;
+  visible: boolean;
+  speech: string;
+}
 
 export interface EngineCallbacks {
   onSelectResident: (id: string) => void;
   onMovePlayerTarget: (x: number, z: number) => void;
   onPlayerMoveTick: (x: number, z: number, heading: number) => void;
   onProjections: (items: ResidentProjection[]) => void;
+  onPeerProjections?: (items: PeerProjection[]) => void;
+  onThunder?: () => void;
 }
 
 export interface MoveInputState {
@@ -88,6 +100,28 @@ export class LivingWorldEngine {
   private activeWeatherMode = 'sunny';
   private guideBeacon: THREE.Mesh;
 
+  // Stormy lightning bolt & sky flash impulse
+  private lightningLine: THREE.Line;
+  private lightningTimer = 0;
+  private lightningCooldown = 5.5;
+  private lightningFlash = 0;
+
+  // Fading snow footprints ring buffer
+  private snowPrints: Array<{ mesh: THREE.Mesh; age: number }> = [];
+  private snowPrintCursor = 0;
+  private lastFootprintPos = new Map<string, { x: number; z: number; left: boolean }>();
+
+  // Optional First-Person camera state
+  private cameraMode: 'third' | 'first' = 'third';
+  private fpYaw = Math.PI;
+  private fpPitch = 0;
+  private isDraggingLook = false;
+  private lastLookPos = { x: 0, y: 0 };
+
+  // Remote multiplayer peers
+  private remotePeers: RemotePeer[] = [];
+  private remotePeerRigs = new Map<string, { rig: HumanoidRig; motion: RigMotionState; shirt: string }>();
+
   private worldRef: WorldState;
   private playerMode: PlayerMode = 'god';
   private selectedId: string | null = null;
@@ -106,6 +140,7 @@ export class LivingWorldEngine {
 
   private onResizeBound: () => void;
   private onPointerDownBound: (e: PointerEvent) => void;
+  private onPointerMoveBound: (e: PointerEvent) => void;
   private onPointerUpBound: (e: PointerEvent) => void;
   private onKeyDownBound: (e: KeyboardEvent) => void;
   private onKeyUpBound: (e: KeyboardEvent) => void;
@@ -262,18 +297,65 @@ export class LivingWorldEngine {
     this.guideBeacon.visible = false;
     this.scene.add(this.guideBeacon);
 
+    // Jagged 3D lightning bolt for stormy weather
+    const boltGeo = new THREE.BufferGeometry().setFromPoints(
+      Array.from({ length: 10 }, () => new THREE.Vector3())
+    );
+    this.lightningLine = new THREE.Line(
+      boltGeo,
+      new THREE.LineBasicMaterial({ color: '#eef8ff', transparent: true, opacity: 0.95 })
+    );
+    this.lightningLine.visible = false;
+    this.scene.add(this.lightningLine);
+
+    // Pool of soft fading snow footprint decals
+    const printGeo = new THREE.CircleGeometry(0.14, 8);
+    printGeo.rotateX(-Math.PI / 2);
+    printGeo.scale(0.85, 1, 1.35);
+    for (let i = 0; i < 48; i += 1) {
+      const mesh = new THREE.Mesh(
+        printGeo,
+        new THREE.MeshBasicMaterial({
+          color: '#9db4c9',
+          transparent: true,
+          opacity: 0,
+          depthWrite: false,
+        })
+      );
+      mesh.position.y = 0.025;
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.snowPrints.push({ mesh, age: 99 });
+    }
+
     this.syncResidents(initialWorld.residents);
 
     this.onResizeBound = () => this.handleResize();
     this.onPointerDownBound = (e) => {
       this.pointerDownPos = { x: e.clientX, y: e.clientY };
+      this.lastLookPos = { x: e.clientX, y: e.clientY };
+      if (this.playerMode === 'human' && this.cameraMode === 'first') {
+        this.isDraggingLook = true;
+      }
     };
-    this.onPointerUpBound = (e) => this.handlePointerUp(e);
+    this.onPointerMoveBound = (e) => {
+      if (!this.isDraggingLook || this.playerMode !== 'human' || this.cameraMode !== 'first') return;
+      const dx = e.clientX - this.lastLookPos.x;
+      const dy = e.clientY - this.lastLookPos.y;
+      this.lastLookPos = { x: e.clientX, y: e.clientY };
+      this.fpYaw -= dx * 0.0055;
+      this.fpPitch = clamp(this.fpPitch - dy * 0.0045, -0.58, 0.58);
+    };
+    this.onPointerUpBound = (e) => {
+      this.isDraggingLook = false;
+      this.handlePointerUp(e);
+    };
     this.onKeyDownBound = (e) => this.handleKey(e, true);
     this.onKeyUpBound = (e) => this.handleKey(e, false);
 
     window.addEventListener('resize', this.onResizeBound);
     this.renderer.domElement.addEventListener('pointerdown', this.onPointerDownBound);
+    window.addEventListener('pointermove', this.onPointerMoveBound);
     this.renderer.domElement.addEventListener('pointerup', this.onPointerUpBound);
     window.addEventListener('keydown', this.onKeyDownBound);
     window.addEventListener('keyup', this.onKeyUpBound);
@@ -292,11 +374,70 @@ export class LivingWorldEngine {
     this.playerMode = playerMode;
     this.selectedId = selectedId;
     this.controls.enabled = playerMode === 'god';
+    const hideHead = playerMode === 'human' && this.cameraMode === 'first';
+    this.playerRig.headGroup.visible = !hideHead;
     if (this.playerRig.aura) {
       this.playerRig.aura.visible = playerMode === 'god' && !world.player.auraHidden;
     }
     this.playerRig.selectionRing.visible = playerMode === 'god' && !world.player.auraHidden;
     this.syncResidents(world.residents);
+  }
+
+  public setCameraMode(mode: 'third' | 'first') {
+    if (this.cameraMode === mode) return;
+    this.cameraMode = mode;
+    if (mode === 'first') {
+      const h = this.activeInteriorId ? this.interiorPlayerPos.heading : this.worldRef.player.heading;
+      this.fpYaw = h;
+      this.fpPitch = -0.04;
+    }
+    const hideHead = this.playerMode === 'human' && mode === 'first';
+    this.playerRig.headGroup.visible = !hideHead;
+    if (this.playerRig.aura) {
+      this.playerRig.aura.visible = this.playerMode === 'god' && !this.worldRef.player.auraHidden;
+    }
+    this.playerRig.selectionRing.visible = this.playerMode === 'god' && !this.worldRef.player.auraHidden;
+  }
+
+  public syncRemotePeers(peers: RemotePeer[]) {
+    this.remotePeers = peers;
+    const activeIds = new Set<string>();
+    for (const peer of peers) {
+      activeIds.add(peer.id);
+      const existing = this.remotePeerRigs.get(peer.id);
+      if (!existing || existing.shirt !== peer.shirt) {
+        if (existing) this.scene.remove(existing.rig.root);
+        const rig = createHumanoidRig(
+          {
+            skin: '#e5bc98',
+            hair: '#2a221d',
+            shirt: peer.shirt || '#3c8bd4',
+            pants: '#2c3340',
+            accent: '#7ce8c3',
+          },
+          false,
+          !this.isSoftwareGl,
+          'peer'
+        );
+        const mat = rig.selectionRing.material as THREE.MeshBasicMaterial;
+        mat.color.set('#5ee7b7');
+        mat.opacity = 0.7;
+        rig.root.position.set(peer.x, 0, peer.z);
+        rig.root.rotation.y = peer.heading;
+        this.scene.add(rig.root);
+        this.remotePeerRigs.set(peer.id, {
+          rig,
+          motion: createRigMotionState(peer.x, peer.z, peer.heading, rig.baseBobPhase),
+          shirt: peer.shirt,
+        });
+      }
+    }
+    for (const [id, entry] of this.remotePeerRigs.entries()) {
+      if (!activeIds.has(id)) {
+        this.scene.remove(entry.rig.root);
+        this.remotePeerRigs.delete(id);
+      }
+    }
   }
 
   public setMoveInput(key: keyof MoveInputState, active: boolean) {
@@ -479,6 +620,7 @@ export class LivingWorldEngine {
     window.clearTimeout(this.frameId);
     window.removeEventListener('resize', this.onResizeBound);
     this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDownBound);
+    window.removeEventListener('pointermove', this.onPointerMoveBound);
     this.renderer.domElement.removeEventListener('pointerup', this.onPointerUpBound);
     window.removeEventListener('keydown', this.onKeyDownBound);
     window.removeEventListener('keyup', this.onKeyUpBound);
@@ -575,7 +717,7 @@ export class LivingWorldEngine {
       }
     }
 
-    if (this.playerMode === 'human') {
+    if (this.playerMode === 'human' && this.cameraMode === 'third') {
       const hitGround = this.raycaster.intersectObject(this.groundPlaneMesh, false);
       if (hitGround.length > 0) {
         const pt = hitGround[0].point;
@@ -655,8 +797,12 @@ export class LivingWorldEngine {
       _targetHor.copy(_dayHor);
     }
 
-    if (s.activeFlash > 0.15) {
-      _targetHor.lerp(new THREE.Color('#eef6ff'), Math.min(0.65, s.activeFlash));
+    if (this.lightningFlash > 0) {
+      this.lightningFlash = Math.max(0, this.lightningFlash - dt * 2.8);
+    }
+    const flashBoost = Math.max(s.activeFlash, this.lightningFlash);
+    if (flashBoost > 0.1) {
+      _targetHor.lerp(new THREE.Color('#eef6ff'), Math.min(0.75, flashBoost));
     }
     const lerpRate = Math.min(1, dt * 3 + 0.12);
     this.townAnim.skyUniforms.topColor.value.lerp(_targetTop, lerpRate);
@@ -677,7 +823,7 @@ export class LivingWorldEngine {
     this.sunLight.position.set(Math.cos(sunAngle) * 38, Math.max(12, dayFactor * 44 + 8), 24);
     this.sunLight.intensity =
       (s.weather === 'stormy' ? 0.6 : s.weather === 'cloudy' || s.weather === 'rainy' ? 0.95 : 0.5 + dayFactor * 1.4) +
-      s.activeFlash * 1.5;
+      flashBoost * 1.8;
     this.sunLight.color.set(h >= 17 && h < 20 ? '#ffc580' : night ? '#8eb2eb' : '#fff2d0');
     this.hemiLight.intensity = night ? 0.45 : 0.98;
     this.sunOrb.visible = sunY > -4 && s.weather !== 'foggy' && s.weather !== 'stormy';
@@ -725,6 +871,40 @@ export class LivingWorldEngine {
         }
       }
       attr.needsUpdate = true;
+    }
+
+    // Stormy jagged lightning bolt strikes
+    if (s.weather === 'stormy' && !this.activeInteriorId) {
+      if (this.lightningTimer > 0) {
+        this.lightningTimer -= dt;
+        this.lightningLine.visible = this.lightningTimer > 0;
+      } else {
+        this.lightningLine.visible = false;
+        this.lightningCooldown -= dt;
+        if (this.lightningCooldown <= 0) {
+          this.lightningCooldown = 4.5 + Math.random() * 5.5;
+          this.lightningTimer = 0.22;
+          this.lightningFlash = 0.92;
+          const bx = (Math.random() - 0.5) * 44;
+          const bz = -18 - Math.random() * 24;
+          const attr = this.lightningLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+          let cx = bx;
+          let cz = bz;
+          for (let i = 0; i < 10; i += 1) {
+            const t = i / 9;
+            if (i > 0) {
+              cx += (Math.random() - 0.5) * 3.2;
+              cz += (Math.random() - 0.5) * 1.4;
+            }
+            attr.setXYZ(i, cx, 36 * (1 - t), cz);
+          }
+          attr.needsUpdate = true;
+          this.lightningLine.visible = true;
+          this.callbacks.onThunder?.();
+        }
+      }
+    } else {
+      this.lightningLine.visible = false;
     }
   }
 
@@ -792,6 +972,107 @@ export class LivingWorldEngine {
     }
   }
 
+  private updateFaceExpression(rig: HumanoidRig, mood: string, isTalking: boolean, elapsed: number) {
+    const blinkWave = Math.sin(elapsed * 0.85 + rig.blinkOffset) * Math.sin(elapsed * 0.37 + rig.blinkOffset * 1.7);
+    const blinking = blinkWave > 0.96;
+    const eyeScaleY = blinking ? 0.12 : 1.0;
+    rig.leftEye.scale.y = eyeScaleY;
+    rig.rightEye.scale.y = eyeScaleY;
+
+    const m = mood || '';
+    const isAngry = /عصب|خشم|تنش|دلخور|ناراض|کلافه|جدی/.test(m);
+    const isSad = /غم|ناراحت|خسته|ناامید|دلتنگ|ترس|نگران/.test(m);
+    const isHappy = /شاد|خوشحال|ذوق|آرام|امید|هیجان|صمیمی|خند|سپاس/.test(m);
+    const isSurprised = /متعجب|شوکه|شگفت|حیرت|کنجکاو/.test(m);
+
+    if (isAngry) {
+      rig.leftBrow.rotation.z = -0.35;
+      rig.rightBrow.rotation.z = 0.35;
+      rig.leftBrow.position.y = 0.085;
+      rig.rightBrow.position.y = 0.085;
+    } else if (isSad) {
+      rig.leftBrow.rotation.z = 0.32;
+      rig.rightBrow.rotation.z = -0.32;
+      rig.leftBrow.position.y = 0.095;
+      rig.rightBrow.position.y = 0.095;
+    } else if (isSurprised) {
+      rig.leftBrow.rotation.z = 0;
+      rig.rightBrow.rotation.z = 0;
+      rig.leftBrow.position.y = 0.135;
+      rig.rightBrow.position.y = 0.135;
+    } else if (isHappy) {
+      rig.leftBrow.rotation.z = 0.08;
+      rig.rightBrow.rotation.z = -0.08;
+      rig.leftBrow.position.y = 0.112;
+      rig.rightBrow.position.y = 0.112;
+    } else {
+      rig.leftBrow.rotation.z = 0;
+      rig.rightBrow.rotation.z = 0;
+      rig.leftBrow.position.y = 0.10;
+      rig.rightBrow.position.y = 0.10;
+    }
+
+    if (isTalking) {
+      const talkOpen = 0.9 + Math.abs(Math.sin(elapsed * 14 + rig.blinkOffset)) * 1.45;
+      rig.mouth.scale.set(0.95, talkOpen, 1);
+      rig.mouth.position.y = -0.102;
+    } else if (isHappy) {
+      rig.mouth.scale.set(1.32, 0.72, 1);
+      rig.mouth.position.y = -0.095;
+    } else if (isSurprised) {
+      rig.mouth.scale.set(0.68, 1.5, 1);
+      rig.mouth.position.y = -0.105;
+    } else if (isSad || isAngry) {
+      rig.mouth.scale.set(0.92, 0.58, 1);
+      rig.mouth.position.y = -0.114;
+    } else {
+      rig.mouth.scale.set(1.0, 0.65, 1);
+      rig.mouth.position.y = -0.102;
+    }
+  }
+
+  private maybeDropSnowFootprint(entityId: string, x: number, z: number, heading: number) {
+    if (this.activeInteriorId) return;
+    const isSnowy = this.worldRef.settings.weather === 'snowy' || this.worldRef.settings.season === 'winter';
+    if (!isSnowy) return;
+    const prev = this.lastFootprintPos.get(entityId);
+    if (!prev) {
+      this.lastFootprintPos.set(entityId, { x, z, left: true });
+      return;
+    }
+    const dist = Math.hypot(x - prev.x, z - prev.z);
+    if (dist < 0.72) return;
+    const side = prev.left ? -0.14 : 0.14;
+    const px = x + Math.cos(heading) * side;
+    const pz = z - Math.sin(heading) * side;
+    const slot = this.snowPrints[this.snowPrintCursor];
+    this.snowPrintCursor = (this.snowPrintCursor + 1) % this.snowPrints.length;
+    slot.mesh.position.set(px, 0.025, pz);
+    slot.mesh.rotation.y = heading;
+    slot.mesh.visible = true;
+    slot.age = 0;
+    (slot.mesh.material as THREE.MeshBasicMaterial).opacity = 0.55;
+    this.lastFootprintPos.set(entityId, { x, z, left: !prev.left });
+  }
+
+  private updateSnowFootprints(dt: number) {
+    const showSnow = !this.activeInteriorId && (this.worldRef.settings.weather === 'snowy' || this.worldRef.settings.season === 'winter');
+    for (const slot of this.snowPrints) {
+      if (!slot.mesh.visible) continue;
+      if (!showSnow) {
+        slot.mesh.visible = false;
+        slot.age = 99;
+        continue;
+      }
+      slot.age += dt;
+      if (slot.age > 14) {
+        slot.mesh.visible = false;
+      } else {
+        (slot.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - slot.age / 14) * 0.52);
+      }
+    }
+  }
+
   private updatePlayerMovement(dt: number) {
     if (!this.playerMotion) {
       this.playerMotion = createRigMotionState(
@@ -817,12 +1098,22 @@ export class LivingWorldEngine {
         if (mag > 0.08 && this.playerMode === 'human') {
           vx = (vx / mag) * Math.min(1, mag);
           vz = (vz / mag) * Math.min(1, mag);
-          const nextX = clamp(this.interiorPlayerPos.x + vx * 4.8 * dt, -layout.halfW, layout.halfW);
-          const nextZ = clamp(this.interiorPlayerPos.z + vz * 4.8 * dt, -layout.halfD, layout.halfD);
+          let moveX = vx;
+          let moveZ = vz;
+          if (this.cameraMode === 'first') {
+            const forwardX = Math.sin(this.fpYaw);
+            const forwardZ = Math.cos(this.fpYaw);
+            const rightX = -Math.cos(this.fpYaw);
+            const rightZ = Math.sin(this.fpYaw);
+            moveX = forwardX * (-vz) + rightX * vx;
+            moveZ = forwardZ * (-vz) + rightZ * vx;
+          }
+          const nextX = clamp(this.interiorPlayerPos.x + moveX * 4.8 * dt, -layout.halfW, layout.halfW);
+          const nextZ = clamp(this.interiorPlayerPos.z + moveZ * 4.8 * dt, -layout.halfD, layout.halfD);
           movedDist = Math.hypot(nextX - this.interiorPlayerPos.x, nextZ - this.interiorPlayerPos.z);
           this.interiorPlayerPos.x = nextX;
           this.interiorPlayerPos.z = nextZ;
-          targetHeading = Math.atan2(vx, vz);
+          targetHeading = this.cameraMode === 'first' ? this.fpYaw : Math.atan2(moveX, moveZ);
           this.interiorPlayerPos.heading = targetHeading;
         }
         const pose = stepMotionTowardsTarget(
@@ -837,10 +1128,18 @@ export class LivingWorldEngine {
         this.playerRig.root.rotation.y = this.playerMotion.heading;
         this.applyPoseToRig(this.playerRig, pose, dt);
         if (this.playerMode === 'human') {
-          this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.interiorPlayerPos.x * 0.4, 6, dt);
-          this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 8.8, 6, dt);
-          this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.interiorPlayerPos.z * 0.35 + 10.6, 6, dt);
-          this.camera.lookAt(this.interiorPlayerPos.x * 0.3, 1.0, this.interiorPlayerPos.z * 0.25 - 0.5);
+          if (this.cameraMode === 'first') {
+            this.camera.position.set(this.interiorPlayerPos.x, 1.62, this.interiorPlayerPos.z);
+            const lookX = this.interiorPlayerPos.x + Math.sin(this.fpYaw) * Math.cos(this.fpPitch) * 6;
+            const lookY = 1.62 + Math.sin(this.fpPitch) * 6;
+            const lookZ = this.interiorPlayerPos.z + Math.cos(this.fpYaw) * Math.cos(this.fpPitch) * 6;
+            this.camera.lookAt(lookX, lookY, lookZ);
+          } else {
+            this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.interiorPlayerPos.x * 0.4, 6, dt);
+            this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 8.8, 6, dt);
+            this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.interiorPlayerPos.z * 0.35 + 10.6, 6, dt);
+            this.camera.lookAt(this.interiorPlayerPos.x * 0.3, 1.0, this.interiorPlayerPos.z * 0.25 - 0.5);
+          }
         }
       }
       return;
@@ -878,12 +1177,22 @@ export class LivingWorldEngine {
       const clampedMag = Math.min(1, mag);
       vx = (vx / mag) * clampedMag;
       vz = (vz / mag) * clampedMag;
-      const nextX = clamp(x + vx * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
-      const nextZ = clamp(z + vz * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
+      let moveX = vx;
+      let moveZ = vz;
+      if (this.cameraMode === 'first') {
+        const forwardX = Math.sin(this.fpYaw);
+        const forwardZ = Math.cos(this.fpYaw);
+        const rightX = -Math.cos(this.fpYaw);
+        const rightZ = Math.sin(this.fpYaw);
+        moveX = forwardX * (-vz) + rightX * vx;
+        moveZ = forwardZ * (-vz) + rightZ * vx;
+      }
+      const nextX = clamp(x + moveX * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
+      const nextZ = clamp(z + moveZ * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
       movedDist = Math.hypot(nextX - x, nextZ - z);
       x = nextX;
       z = nextZ;
-      heading = Math.atan2(vx, vz);
+      heading = this.cameraMode === 'first' ? this.fpYaw : Math.atan2(moveX, moveZ);
       targetX = null;
       targetZ = null;
       moving = true;
@@ -904,6 +1213,10 @@ export class LivingWorldEngine {
       }
     }
 
+    if (this.cameraMode === 'first') {
+      heading = this.fpYaw;
+    }
+
     if (moving || this.worldRef.player.targetX !== targetX) {
       this.worldRef.player.x = x;
       this.worldRef.player.z = z;
@@ -911,6 +1224,7 @@ export class LivingWorldEngine {
       this.worldRef.player.targetX = targetX;
       this.worldRef.player.targetZ = targetZ;
       this.callbacks.onPlayerMoveTick(x, z, heading);
+      if (moving) this.maybeDropSnowFootprint('player', x, z, heading);
     }
 
     const pose = stepMotionTowardsTarget(this.playerMotion, x, z, heading, dt, {
@@ -923,11 +1237,21 @@ export class LivingWorldEngine {
     this.playerRig.root.rotation.y = this.playerMotion.heading;
     this.applyPoseToRig(this.playerRig, pose, dt);
 
-    // Snappy smooth human chase camera
-    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, x, 7, dt);
-    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 9.2, 7, dt);
-    this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, z + 12.2, 7, dt);
-    this.camera.lookAt(x, 1.4, z);
+    if (this.cameraMode === 'first') {
+      const headBob = Math.sin(this.playerMotion.walkPhase * 2) * this.playerMotion.walkWeight * 0.04;
+      const eyeY = 1.62 + headBob;
+      this.camera.position.set(x, eyeY, z);
+      const lookX = x + Math.sin(this.fpYaw) * Math.cos(this.fpPitch) * 10;
+      const lookY = eyeY + Math.sin(this.fpPitch) * 10;
+      const lookZ = z + Math.cos(this.fpYaw) * Math.cos(this.fpPitch) * 10;
+      this.camera.lookAt(lookX, lookY, lookZ);
+    } else {
+      // Snappy smooth human chase camera
+      this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, x, 7, dt);
+      this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 9.2, 7, dt);
+      this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, z + 12.2, 7, dt);
+      this.camera.lookAt(x, 1.4, z);
+    }
   }
 
   private emitProjections() {
@@ -969,6 +1293,28 @@ export class LivingWorldEngine {
       });
     }
     this.callbacks.onProjections(items);
+
+    if (this.callbacks.onPeerProjections) {
+      const peerItems: PeerProjection[] = [];
+      for (const peer of this.remotePeers) {
+        const entry = this.remotePeerRigs.get(peer.id);
+        if (!entry || !entry.rig.root.visible) continue;
+        _vec3.set(entry.rig.root.position.x, 2.45, entry.rig.root.position.z);
+        _vec3.project(this.camera);
+        const visible =
+          _vec3.z > -1 && _vec3.z < 1 && _vec3.x > -1.05 && _vec3.x < 1.05 && _vec3.y > -1.05 && _vec3.y < 1.05;
+        peerItems.push({
+          id: peer.id,
+          name: peer.name,
+          shirt: peer.shirt,
+          x: ((_vec3.x + 1) / 2) * w,
+          y: ((-_vec3.y + 1) / 2) * h,
+          visible,
+          speech: peer.lastChat ?? '',
+        });
+      }
+      this.callbacks.onPeerProjections(peerItems);
+    }
   }
 
   private tick() {
@@ -1008,6 +1354,7 @@ export class LivingWorldEngine {
         rig.root.position.set(motion.x, 0, motion.z);
         rig.root.rotation.y = motion.heading;
         this.applyPoseToRig(rig, pose, dt);
+        this.updateFaceExpression(rig, r.mood, r.speechTimer > 0, this.elapsed);
       } else {
         rig.root.visible = true;
         const gravityFactor =
@@ -1025,7 +1372,29 @@ export class LivingWorldEngine {
         rig.root.position.set(motion.x, 0, motion.z);
         rig.root.rotation.y = motion.heading;
         this.applyPoseToRig(rig, pose, dt);
+        this.updateFaceExpression(rig, r.mood, r.speechTimer > 0, this.elapsed);
+        this.maybeDropSnowFootprint(r.id, motion.x, motion.z, motion.heading);
       }
+    }
+
+    // Update snow footprints fade
+    this.updateSnowFootprints(dt);
+
+    // Animate remote multiplayer peers smoothly
+    for (const peer of this.remotePeers) {
+      const entry = this.remotePeerRigs.get(peer.id);
+      if (!entry) continue;
+      const sameRoom = (peer.interiorId ?? null) === (this.activeInteriorId ?? null);
+      entry.rig.root.visible = sameRoom;
+      if (!sameRoom) continue;
+      const pose = stepMotionTowardsTarget(entry.motion, peer.x, peer.z, peer.heading, dt, {
+        maxSpeed: 8.5,
+        gravity: this.worldRef.settings.gravity,
+      });
+      entry.rig.root.position.set(entry.motion.x, 0, entry.motion.z);
+      entry.rig.root.rotation.y = entry.motion.heading;
+      this.applyPoseToRig(entry.rig, pose, dt);
+      this.updateFaceExpression(entry.rig, 'شاد', Boolean(peer.lastChat), this.elapsed);
     }
 
     // Active social conversation arc between two residents
