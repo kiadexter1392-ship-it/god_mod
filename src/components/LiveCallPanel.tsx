@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Volume2 } from 'lucide-react';
 import { SEASON_LABELS, WEATHER_LABELS, getLocationById } from '../world/config';
 import { formatWorldClock } from '../world/simulation';
-import type { PlayerAvatar, PlayerMode, Resident, WorldSettings } from '../world/types';
+import type { ExecutedAction, PlayerAvatar, PlayerMode, Resident, WorldSettings } from '../world/types';
 
 export interface LiveWorldContext {
   townName: string;
@@ -18,6 +18,7 @@ interface LiveCallPanelProps {
   autoStart?: boolean;
   onLiveSpeech: (residentId: string, text: string) => void;
   onCommitTurn: (residentId: string, role: 'player' | 'resident', text: string) => void;
+  onExecuteAction: (residentId: string, action: ExecutedAction) => string;
   onCallEnded: (residentId: string, exchangeCount: number) => void;
   onCloseCall: () => void;
 }
@@ -78,6 +79,7 @@ export function LiveCallPanel({
   autoStart = false,
   onLiveSpeech,
   onCommitTurn,
+  onExecuteAction,
   onCallEnded,
   onCloseCall,
 }: LiveCallPanelProps) {
@@ -111,6 +113,8 @@ export function LiveCallPanel({
   onLiveSpeechRef.current = onLiveSpeech;
   const onCommitTurnRef = useRef(onCommitTurn);
   onCommitTurnRef.current = onCommitTurn;
+  const onExecuteActionRef = useRef(onExecuteAction);
+  onExecuteActionRef.current = onExecuteAction;
   const onCallEndedRef = useRef(onCallEnded);
   onCallEndedRef.current = onCallEnded;
 
@@ -245,6 +249,15 @@ export function LiveCallPanel({
             personality: res.personality,
             bio: res.bio,
             coreGoal: res.coreGoal,
+            activeGoal: res.activeGoal
+              ? {
+                  title: res.activeGoal.title,
+                  reason: res.activeGoal.reason,
+                  progress: res.activeGoal.progress,
+                  destinationId: res.activeGoal.destinationId,
+                  status: res.activeGoal.status,
+                }
+              : null,
             mood: res.mood,
             actionLabel: res.actionLabel,
             locationName: loc.name,
@@ -283,11 +296,36 @@ export function LiveCallPanel({
             audio?: string;
             inputTranscript?: string;
             outputTranscript?: string;
+            toolCall?: { id: string; name: string; args?: Record<string, unknown> };
             turnComplete?: boolean;
             interrupted?: boolean;
             error?: string;
             closed?: boolean;
           };
+
+          if (msg.toolCall && msg.toolCall.id && msg.toolCall.name) {
+            const args = msg.toolCall.args ?? {};
+            const action: ExecutedAction = {
+              type: msg.toolCall.name as ExecutedAction['type'],
+              destinationId: typeof args.destinationId === 'string' ? (args.destinationId as ExecutedAction['destinationId']) : undefined,
+              itemName: typeof args.itemName === 'string' ? args.itemName : undefined,
+              itemDesc: typeof args.itemDesc === 'string' ? args.itemDesc : undefined,
+              itemKind: typeof args.itemKind === 'string' ? (args.itemKind as ExecutedAction['itemKind']) : undefined,
+              photoCaption: typeof args.caption === 'string' ? args.caption : undefined,
+              goalReason: typeof args.reason === 'string' ? args.reason : undefined,
+            };
+            const resultText = onExecuteActionRef.current(residentRef.current.id, action);
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'toolResponse',
+                  id: msg.toolCall.id,
+                  name: msg.toolCall.name,
+                  result: resultText,
+                })
+              );
+            }
+          }
 
           if (msg.error) {
             setErrorMsg(msg.error);

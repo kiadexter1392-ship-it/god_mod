@@ -1,6 +1,9 @@
 import type {
   ChatApiRequest,
   ChatApiResponse,
+  GiveItemApiResponse,
+  InventoryItem,
+  PlayerMode,
   Resident,
   TickApiResponse,
   WorldEventApiResponse,
@@ -30,8 +33,17 @@ export function sendChatToResident(payload: ChatApiRequest): Promise<ChatApiResp
   return postJson<ChatApiResponse>('/api/world/chat', payload);
 }
 
+export function giveItemToResident(payload: {
+  world: Pick<WorldState, 'townName' | 'settings' | 'player' | 'recentEvents' | 'rumors' | 'groups'>;
+  resident: Resident;
+  item: InventoryItem;
+  playerMode: PlayerMode;
+}): Promise<GiveItemApiResponse> {
+  return postJson<GiveItemApiResponse>('/api/world/give-item', payload);
+}
+
 export function runAutonomousTick(
-  world: Pick<WorldState, 'townName' | 'settings' | 'player' | 'recentEvents'>,
+  world: Pick<WorldState, 'townName' | 'settings' | 'player' | 'recentEvents' | 'rumors' | 'groups'>,
   resident: Resident,
   partner?: Resident
 ): Promise<TickApiResponse> {

@@ -42,6 +42,104 @@ export interface RelationshipState {
   summary: string;
 }
 
+export type ResidentActivityState =
+  | 'working'
+  | 'walking'
+  | 'waiting_player'
+  | 'leading_player'
+  | 'following_player'
+  | 'talking'
+  | 'resting';
+
+export interface ResidentGoal {
+  title: string;
+  reason: string;
+  destinationId: LocationId;
+  progress: number; // 0..100
+  status: 'active' | 'waiting' | 'done';
+}
+
+export interface InventoryItem {
+  id: string;
+  name: string;
+  description: string;
+  fromName: string;
+  day: number;
+  timeMinutes: number;
+  kind: 'food' | 'drink' | 'item' | 'photo' | 'clue';
+}
+
+export interface CapturedPhoto {
+  id: string;
+  dataUrl: string;
+  caption: string;
+  photographerId: string;
+  photographerName: string;
+  locationName: string;
+  day: number;
+  timeMinutes: number;
+}
+
+export interface ActiveGuide {
+  residentId: string;
+  destinationId: LocationId;
+  reason: string;
+  mode: 'lead' | 'follow';
+}
+
+export type ResidentActionType =
+  | 'none'
+  | 'take_photo'
+  | 'lead_player'
+  | 'follow_player'
+  | 'give_item'
+  | 'trade_money'
+  | 'start_goal'
+  | 'wait_here'
+  | 'walk_to';
+
+export interface ExecutedAction {
+  type: ResidentActionType;
+  destinationId?: LocationId;
+  itemName?: string;
+  itemDesc?: string;
+  itemKind?: InventoryItem['kind'];
+  moneyDelta?: number; // positive = resident gives player, negative = player pays resident
+  photoCaption?: string;
+  goalTitle?: string;
+  goalReason?: string;
+  goalProgress?: number;
+}
+
+export interface SocialRumor {
+  id: string;
+  text: string;
+  originName: string;
+  kind: 'gossip' | 'miracle' | 'conflict' | 'goal' | 'secret';
+  credibility: number; // 0..100
+  intensity: number; // 1..10
+  knownBy: string[]; // resident IDs who have heard this rumor
+  day: number;
+  timeMinutes: number;
+}
+
+export interface SocialGroup {
+  id: string;
+  name: string;
+  description: string;
+  mood: 'friendly' | 'secret' | 'tense';
+  memberIds: string[];
+  createdDay: number;
+}
+
+export interface ResidentRelationEdge {
+  score: number; // -100..100 (warmth/friendship)
+  trust?: number; // 0..100
+  suspicion?: number; // 0..100
+  stance?: 'ally' | 'friend' | 'neutral' | 'rival';
+  note: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'player' | 'resident' | 'miracle' | 'system';
@@ -49,6 +147,8 @@ export interface ChatMessage {
   text: string;
   innerThought?: string;
   action?: string;
+  executedActionLabel?: string;
+  photoDataUrl?: string;
   timeLabel: string;
 }
 
@@ -84,10 +184,12 @@ export interface Resident {
   lastSpeech: string;
   speechTimer: number; // seconds remaining for 3D overhead speech bubble
   actionLabel: string;
+  activeGoal?: ResidentGoal;
+  activityState?: ResidentActivityState;
   believesPlayerIsGod: boolean;
   knowsAiOrSimulation: boolean; // default false; only changes if God explicitly reveals it
   playerRelation: RelationshipState;
-  relations: Record<string, { score: number; note: string }>; // other residentId -> -100..100
+  relations: Record<string, ResidentRelationEdge>; // other residentId -> edge
   memories: MemoryItem[];
   chatHistory: ChatMessage[];
   lastThoughtAt: number;
@@ -108,6 +210,7 @@ export interface PlayerAvatar {
   targetZ: number | null;
   visibleInWorld: boolean;
   auraHidden: boolean; // Always hidden in human mode; toggleable in god mode
+  inventory?: InventoryItem[];
 }
 
 export interface WorldSettings {
@@ -130,7 +233,7 @@ export interface WorldLogEntry {
   id: string;
   day: number;
   timeMinutes: number;
-  type: 'thought' | 'conversation' | 'player_chat' | 'event' | 'miracle' | 'god_edit' | 'reveal';
+  type: 'thought' | 'conversation' | 'player_chat' | 'event' | 'miracle' | 'god_edit' | 'reveal' | 'rumor' | 'conflict' | 'group';
   actorName: string;
   secondaryName?: string;
   text: string;
@@ -145,10 +248,14 @@ export interface WorldState {
   residents: Resident[];
   logs: WorldLogEntry[];
   recentEvents: string[];
+  photos?: CapturedPhoto[];
+  activeGuide?: ActiveGuide | null;
+  rumors?: SocialRumor[];
+  groups?: SocialGroup[];
 }
 
 export interface ChatApiRequest {
-  world: Pick<WorldState, 'townName' | 'settings' | 'player' | 'recentEvents'>;
+  world: Pick<WorldState, 'townName' | 'settings' | 'player' | 'recentEvents' | 'rumors' | 'groups'>;
   resident: Resident;
   message: string;
   actionType?: 'talk' | 'gift' | 'invite_cafe' | 'share_secret' | 'joke' | 'reveal_god' | 'show_miracle';
@@ -171,6 +278,33 @@ export interface ChatApiResponse {
   memoryToAdd: string;
   destinationId: LocationId;
   relationSummary: string;
+  executedAction?: ExecutedAction;
+}
+
+export interface GiveItemApiResponse {
+  reply: string;
+  innerThought: string;
+  action: string;
+  mood: string;
+  happinessDelta: number;
+  trustDelta: number;
+  friendshipDelta: number;
+  suspicionDelta: number;
+  memoryToAdd: string;
+  relationSummary: string;
+  goalUpdate?: {
+    title?: string;
+    reason?: string;
+    destinationId?: LocationId;
+    progress?: number;
+    status?: 'active' | 'waiting' | 'done';
+  };
+  rumorToCreate?: {
+    text: string;
+    kind: SocialRumor['kind'];
+    credibility: number;
+  };
+  executedAction?: ExecutedAction;
 }
 
 export interface TickApiResponse {
@@ -179,6 +313,7 @@ export interface TickApiResponse {
   innerThought: string;
   speech: string;
   partnerSpeech?: string;
+  dialogueTurns?: Array<{ speakerId: string; text: string }>;
   action: string;
   mood: string;
   happinessDelta: number;
@@ -187,7 +322,31 @@ export interface TickApiResponse {
   memoryToAdd: string;
   partnerMemoryToAdd?: string;
   relationDelta?: number;
+  trustDelta?: number;
+  suspicionDelta?: number;
   relationNote?: string;
+  conflictFlag?: boolean;
+  rumorToCreate?: {
+    text: string;
+    kind: SocialRumor['kind'];
+    credibility: number;
+    intensity?: number;
+  };
+  rumorSpreadId?: string;
+  groupUpdate?: {
+    name: string;
+    description: string;
+    mood: SocialGroup['mood'];
+    memberIds: string[];
+  };
+  goalUpdate?: {
+    title?: string;
+    reason?: string;
+    destinationId?: LocationId;
+    progress?: number;
+    status?: 'active' | 'waiting' | 'done';
+  };
+  executedAction?: ExecutedAction;
 }
 
 export interface WorldEventReaction {

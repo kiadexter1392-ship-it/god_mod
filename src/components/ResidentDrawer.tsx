@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 import { Mic, PhoneCall } from 'lucide-react';
 import { LiveCallPanel, type LiveWorldContext } from './LiveCallPanel';
 import { WORLD_LOCATIONS, getLocationById } from '../world/config';
+import { isEnterableLocation } from '../world/interiors';
 import { formatBeliefLabel, formatWorldClock } from '../world/simulation';
-import type { LocationId, PlayerMode, Resident } from '../world/types';
+import type { ExecutedAction, LocationId, PlayerMode, Resident } from '../world/types';
 
 interface ResidentDrawerProps {
   resident: Resident;
@@ -21,6 +22,7 @@ interface ResidentDrawerProps {
   ) => Promise<void>;
   onLiveSpeech: (residentId: string, text: string) => void;
   onCommitLiveTurn: (residentId: string, role: 'player' | 'resident', text: string) => void;
+  onExecuteLiveAction: (residentId: string, action: ExecutedAction) => string;
   onLiveCallEnded: (residentId: string, exchangeCount: number) => void;
   onUpdateResident: (updated: Resident, logText?: string) => void;
   onInjectMemory: (residentId: string, memoryText: string, source: 'life' | 'god') => void;
@@ -28,6 +30,7 @@ interface ResidentDrawerProps {
   onWipeGodAwareness: (residentId: string) => void;
   onForceConverse: (aId: string, bId: string) => void;
   onDeleteResident: (residentId: string) => void;
+  onEnterBuilding?: (locationId: LocationId) => void;
 }
 
 type DrawerTab = 'chat' | 'mind' | 'edit';
@@ -44,6 +47,7 @@ export function ResidentDrawer({
   onSendMessage,
   onLiveSpeech,
   onCommitLiveTurn,
+  onExecuteLiveAction,
   onLiveCallEnded,
   onUpdateResident,
   onInjectMemory,
@@ -51,6 +55,7 @@ export function ResidentDrawer({
   onWipeGodAwareness,
   onForceConverse,
   onDeleteResident,
+  onEnterBuilding,
 }: ResidentDrawerProps) {
   const [tab, setTab] = useState<DrawerTab>('chat');
   const [liveCallOpen, setLiveCallOpen] = useState<boolean>(autoStartVoice);
@@ -121,6 +126,19 @@ export function ResidentDrawer({
             <PhoneCall className="h-3.5 w-3.5" />
             <span>تماس زنده</span>
           </button>
+          {onEnterBuilding && isEnterableLocation(resident.currentLocationId) && (
+            <button
+              type="button"
+              onClick={() => {
+                onEnterBuilding(resident.currentLocationId);
+                onClose();
+              }}
+              className="cursor-pointer min-h-[38px] px-2.5 rounded-lg bg-[#2f3d52] hover:bg-[#3c4d66] text-xs font-semibold text-[#f5d388] border border-[#e0a84b]/40"
+              title="ورود به داخل این ساختمان"
+            >
+              داخل
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onFocus(resident.id)}
@@ -188,12 +206,35 @@ export function ResidentDrawer({
                 autoStart={autoStartPending}
                 onLiveSpeech={onLiveSpeech}
                 onCommitTurn={onCommitLiveTurn}
+                onExecuteAction={onExecuteLiveAction}
                 onCallEnded={onLiveCallEnded}
                 onCloseCall={() => {
                   setLiveCallOpen(false);
                   setAutoStartPending(false);
                 }}
               />
+            )}
+
+            {/* Real Active Goal Card */}
+            {resident.activeGoal && (
+              <div className="rounded-xl bg-[#162230] border border-[#2f455e] p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-[#9fd4ff]">هدف واقعی الان</span>
+                  <span dir="ltr" className="font-mono-num text-[10px] text-[#cfe7ff]">
+                    {resident.activeGoal.progress}%
+                  </span>
+                </div>
+                <div className="text-xs font-bold text-[#f4f0e8]">{resident.activeGoal.title}</div>
+                <div className="text-[11px] text-[#a9bdd1] leading-snug">
+                  {resident.activeGoal.reason} · مقصد: {getLocationById(resident.activeGoal.destinationId).name}
+                </div>
+                <div className="h-1.5 rounded-full bg-[#0c141d] overflow-hidden" dir="ltr">
+                  <div
+                    className="h-full bg-[#5cb8ff] transition-all duration-300"
+                    style={{ width: `${resident.activeGoal.progress}%` }}
+                  />
+                </div>
+              </div>
             )}
 
             {/* Current live thought card */}
@@ -230,6 +271,18 @@ export function ResidentDrawer({
                       <span dir="ltr" className="font-mono-num">{m.timeLabel}</span>
                     </div>
                     <p>{m.text}</p>
+                    {m.photoDataUrl && (
+                      <img
+                        src={m.photoDataUrl}
+                        alt="عکس گرفته‌شده در بام‌شهر"
+                        className="mt-2 w-full rounded-lg border border-white/15 object-cover max-h-48"
+                      />
+                    )}
+                    {m.executedActionLabel && (
+                      <div className="mt-1.5 text-[11px] font-bold text-[#8ef0c2]">
+                        {m.executedActionLabel}
+                      </div>
+                    )}
                     {m.action && (
                       <div className="mt-1 text-[11px] italic opacity-75">({m.action})</div>
                     )}

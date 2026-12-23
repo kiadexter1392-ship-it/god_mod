@@ -1,16 +1,17 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { WORLD_RADIUS } from './config';
+import { WORLD_RADIUS, getLocationById } from './config';
 import {
   buildTownEnvironment,
   createHumanoidRig,
   type HumanoidRig,
   type TownAnimatedRefs,
 } from './models';
+import { buildInterior, type InteriorLayout } from './interiors';
 import { clamp, distance2D, isNightTime } from './simulation';
 import { createMeadowTexture } from './textures';
-import type { PlayerMode, Resident, ResidentProjection, WorldState } from './types';
+import type { LocationId, PlayerMode, Resident, ResidentProjection, WorldState } from './types';
 
 export interface EngineCallbacks {
   onSelectResident: (id: string) => void;
@@ -60,7 +61,14 @@ export class LivingWorldEngine {
   private windowMats: THREE.MeshStandardMaterial[] = [];
   private lampMats: THREE.MeshStandardMaterial[] = [];
   private foliageMats: THREE.MeshStandardMaterial[] = [];
+  private townGroup: THREE.Group;
   private townAnim: TownAnimatedRefs;
+
+  private activeInteriorId: LocationId | null = null;
+  private interiorCache = new Map<LocationId, InteriorLayout>();
+  private interiorPlayerPos = { x: 0, z: 3.1, heading: Math.PI };
+  private activeConversation: { aId: string; bId: string } | null = null;
+  private talkArcLine: THREE.Line;
 
   private playerRig: HumanoidRig;
   private residentRigs = new Map<string, HumanoidRig>();
@@ -70,6 +78,7 @@ export class LivingWorldEngine {
   private rainPoints: THREE.Points;
   private rainPos: Float32Array;
   private activeWeatherMode = 'sunny';
+  private guideBeacon: THREE.Mesh;
 
   private worldRef: WorldState;
   private playerMode: PlayerMode = 'god';
@@ -191,8 +200,19 @@ export class LivingWorldEngine {
       this.lampMats,
       this.foliageMats
     );
+    this.townGroup = town;
     this.townAnim = anim;
     this.scene.add(town);
+
+    const arcGeo = new THREE.BufferGeometry().setFromPoints(
+      Array.from({ length: 17 }, () => new THREE.Vector3())
+    );
+    this.talkArcLine = new THREE.Line(
+      arcGeo,
+      new THREE.LineBasicMaterial({ color: '#f2c15a', transparent: true, opacity: 0.85 })
+    );
+    this.talkArcLine.visible = false;
+    this.scene.add(this.talkArcLine);
 
     const count = 460;
     this.rainPos = new Float32Array(count * 3);
@@ -213,6 +233,20 @@ export class LivingWorldEngine {
     this.playerRig = createHumanoidRig(initialWorld.player, true, !this.isSoftwareGl, 'player');
     this.playerRig.root.position.set(initialWorld.player.x, 0, initialWorld.player.z);
     this.scene.add(this.playerRig.root);
+
+    this.guideBeacon = new THREE.Mesh(
+      new THREE.RingGeometry(1.5, 2.2, 32),
+      new THREE.MeshBasicMaterial({
+        color: '#f2c15a',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+      })
+    );
+    this.guideBeacon.rotation.x = -Math.PI / 2;
+    this.guideBeacon.position.set(0, 0.14, 0);
+    this.guideBeacon.visible = false;
+    this.scene.add(this.guideBeacon);
 
     this.syncResidents(initialWorld.residents);
 
@@ -260,10 +294,54 @@ export class LivingWorldEngine {
     this.joystickVec.y = clamp(y, -1, 1);
   }
 
+  public setActiveInterior(locationId: LocationId | null) {
+    if (this.activeInteriorId === locationId) return;
+    // Hide previous interior if any
+    if (this.activeInteriorId) {
+      const prev = this.interiorCache.get(this.activeInteriorId);
+      if (prev) prev.group.visible = false;
+    }
+    this.activeInteriorId = locationId;
+
+    if (locationId) {
+      let layout = this.interiorCache.get(locationId);
+      if (!layout) {
+        layout = buildInterior(locationId, !this.isSoftwareGl);
+        this.interiorCache.set(locationId, layout);
+        this.scene.add(layout.group);
+      }
+      layout.group.visible = true;
+      this.interiorPlayerPos = { x: layout.entryPos.x, z: layout.entryPos.z, heading: Math.PI };
+      this.townGroup.visible = false;
+      this.groundPlaneMesh.visible = false;
+      this.sunOrb.visible = false;
+      this.rainPoints.visible = false;
+      this.guideBeacon.visible = false;
+      this.scene.background = new THREE.Color(layout.bgColor);
+      this.scene.fog = null;
+      this.camera.position.set(0, 10.6, 12.2);
+      this.controls.target.set(0, 1.0, -0.6);
+      this.controls.update();
+    } else {
+      this.townGroup.visible = true;
+      this.groundPlaneMesh.visible = true;
+      this.scene.fog = new THREE.FogExp2('#c8e2f6', 0.0048);
+      this.camera.position.set(this.worldRef.player.x, 22, this.worldRef.player.z + 30);
+      this.controls.target.set(this.worldRef.player.x, 1.4, this.worldRef.player.z);
+      this.controls.update();
+      this.applyAtmosphere(0.1);
+    }
+    this.emitProjections();
+  }
+
+  public setActiveConversationPair(aId: string | null, bId: string | null) {
+    this.activeConversation = aId && bId ? { aId, bId } : null;
+  }
+
   public focusResident(id: string) {
     const r = this.worldRef.residents.find((x) => x.id === id);
     if (!r) return;
-    if (this.playerMode === 'god') {
+    if (this.playerMode === 'god' && !this.activeInteriorId) {
       this.controls.target.set(r.x, 1.4, r.z);
     }
   }
@@ -271,6 +349,73 @@ export class LivingWorldEngine {
   public captureSnapshotDataUrl(): string {
     this.renderer.render(this.scene, this.camera);
     return this.renderer.domElement.toDataURL('image/jpeg', 0.88);
+  }
+
+  public captureResidentPhoto(residentId: string): string {
+    const photographer = this.worldRef.residents.find((r) => r.id === residentId);
+    const p = this.worldRef.player;
+    const savedPos = this.camera.position.clone();
+    const savedTarget = this.controls.target.clone();
+    const savedQuat = this.camera.quaternion.clone();
+
+    if (this.activeInteriorId) {
+      const rig = this.residentRigs.get(residentId);
+      const px = this.playerRig.root.position.x;
+      const pz = this.playerRig.root.position.z;
+      if (rig && rig.root.visible) {
+        let dx = px - rig.root.position.x;
+        let dz = pz - rig.root.position.z;
+        const dist = Math.max(0.5, Math.hypot(dx, dz));
+        dx /= dist;
+        dz /= dist;
+        this.camera.position.set(rig.root.position.x - dx * 1.9, 2.3, rig.root.position.z - dz * 1.9);
+        this.camera.lookAt(px, 1.4, pz);
+      } else {
+        this.camera.position.set(0, 4.5, 6.2);
+        this.camera.lookAt(px, 1.3, pz);
+      }
+    } else if (photographer) {
+      let dx = p.x - photographer.x;
+      let dz = p.z - photographer.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist < 0.5) {
+        dx = 0;
+        dz = 1;
+      } else {
+        dx /= dist;
+        dz /= dist;
+      }
+      // Position camera just behind/beside photographer's shoulder looking toward the player
+      const camX = photographer.x - dx * 2.2 + -dz * 0.9;
+      const camZ = photographer.z - dz * 2.2 + dx * 0.9;
+      this.camera.position.set(camX, 2.55, camZ);
+      this.camera.lookAt(p.x, 1.45, p.z);
+    } else {
+      this.camera.position.set(p.x + 3.5, 2.8, p.z + 5.0);
+      this.camera.lookAt(p.x, 1.4, p.z);
+    }
+
+    this.renderer.render(this.scene, this.camera);
+
+    // Downscale cleanly to a compact portrait JPEG so storage & sync stay fast
+    const srcCanvas = this.renderer.domElement;
+    const outW = 480;
+    const outH = Math.max(240, Math.round((srcCanvas.height / Math.max(1, srcCanvas.width)) * outW));
+    const thumb = document.createElement('canvas');
+    thumb.width = outW;
+    thumb.height = outH;
+    const ctx = thumb.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(srcCanvas, 0, 0, outW, outH);
+    }
+    const dataUrl = ctx ? thumb.toDataURL('image/jpeg', 0.78) : srcCanvas.toDataURL('image/jpeg', 0.72);
+
+    this.camera.position.copy(savedPos);
+    this.camera.quaternion.copy(savedQuat);
+    this.controls.target.copy(savedTarget);
+    this.renderer.render(this.scene, this.camera);
+
+    return dataUrl;
   }
 
   public dispose() {
@@ -363,7 +508,8 @@ export class LivingWorldEngine {
     this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     this.raycaster.setFromCamera(this.pointer, this.camera);
 
-    const hitRes = this.raycaster.intersectObjects(this.residentHitboxes, false);
+    const visibleHitboxes = this.residentHitboxes.filter((h) => h.parent?.visible !== false);
+    const hitRes = this.raycaster.intersectObjects(visibleHitboxes, false);
     if (hitRes.length > 0) {
       const id = String(hitRes[0].object.userData.residentId ?? '');
       if (id) {
@@ -410,6 +556,14 @@ export class LivingWorldEngine {
   }
 
   private applyAtmosphere(dt: number) {
+    if (this.activeInteriorId) {
+      this.sunLight.intensity = 1.05;
+      this.sunLight.color.set('#fff1d4');
+      this.hemiLight.intensity = 1.0;
+      this.rainPoints.visible = false;
+      this.sunOrb.visible = false;
+      return;
+    }
     const s = this.worldRef.settings;
     const h = (((s.timeMinutes % 1440) + 1440) % 1440) / 60;
     const sunAngle = ((h - 6) / 12) * Math.PI;
@@ -608,6 +762,38 @@ export class LivingWorldEngine {
   }
 
   private updatePlayerMovement(dt: number) {
+    if (this.activeInteriorId) {
+      const layout = this.interiorCache.get(this.activeInteriorId);
+      if (layout) {
+        let vx = this.joystickVec.x;
+        let vz = this.joystickVec.y;
+        if (this.moveInput.forward) vz -= 1;
+        if (this.moveInput.backward) vz += 1;
+        if (this.moveInput.left) vx -= 1;
+        if (this.moveInput.right) vx += 1;
+        const mag = Math.hypot(vx, vz);
+        let moving = false;
+        if (mag > 0.08 && this.playerMode === 'human') {
+          vx = (vx / mag) * Math.min(1, mag);
+          vz = (vz / mag) * Math.min(1, mag);
+          this.interiorPlayerPos.x = clamp(this.interiorPlayerPos.x + vx * 5.2 * dt, -layout.halfW, layout.halfW);
+          this.interiorPlayerPos.z = clamp(this.interiorPlayerPos.z + vz * 5.2 * dt, -layout.halfD, layout.halfD);
+          this.interiorPlayerPos.heading = Math.atan2(vx, vz);
+          moving = true;
+        }
+        this.playerRig.root.position.set(this.interiorPlayerPos.x, 0, this.interiorPlayerPos.z);
+        this.playerRig.root.rotation.y = this.interiorPlayerPos.heading;
+        this.animateRig(this.playerRig, moving, false, this.elapsed * 10, 'normal', dt);
+        if (this.playerMode === 'human') {
+          this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.interiorPlayerPos.x * 0.4, 6, dt);
+          this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 8.8, 6, dt);
+          this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, this.interiorPlayerPos.z * 0.35 + 10.6, 6, dt);
+          this.camera.lookAt(this.interiorPlayerPos.x * 0.3, 1.0, this.interiorPlayerPos.z * 0.25 - 0.5);
+        }
+      }
+      return;
+    }
+
     if (this.playerMode !== 'human') {
       this.animateRig(this.playerRig, false, false, this.elapsed * 2, this.worldRef.settings.gravity, dt);
       this.playerRig.root.position.x = THREE.MathUtils.damp(this.playerRig.root.position.x, this.worldRef.player.x, 9, dt);
@@ -677,12 +863,25 @@ export class LivingWorldEngine {
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     const items: ResidentProjection[] = [];
     for (const r of this.worldRef.residents) {
+      const rig = this.residentRigs.get(r.id);
+      if (this.activeInteriorId && r.currentLocationId !== this.activeInteriorId) {
+        continue;
+      }
       const floatOffset =
-        this.worldRef.settings.gravity === 'zero' ? 3.8 : this.worldRef.settings.gravity === 'low' ? 2.85 : 2.4;
-      _vec3.set(r.x, floatOffset, r.z);
+        this.worldRef.settings.gravity === 'zero' && !this.activeInteriorId
+          ? 3.8
+          : this.worldRef.settings.gravity === 'low' && !this.activeInteriorId
+            ? 2.85
+            : 2.4;
+      const px = this.activeInteriorId && rig ? rig.root.position.x : r.x;
+      const pz = this.activeInteriorId && rig ? rig.root.position.z : r.z;
+      _vec3.set(px, floatOffset, pz);
       _vec3.project(this.camera);
       const visible =
         _vec3.z > -1 && _vec3.z < 1 && _vec3.x > -1.05 && _vec3.x < 1.05 && _vec3.y > -1.05 && _vec3.y < 1.05;
+      const distPlayer = this.activeInteriorId
+        ? distance2D(this.interiorPlayerPos.x, this.interiorPlayerPos.z, px, pz)
+        : distance2D(this.worldRef.player.x, this.worldRef.player.z, r.x, r.z);
       items.push({
         id: r.id,
         name: r.name,
@@ -694,9 +893,7 @@ export class LivingWorldEngine {
         mood: r.mood,
         believesPlayerIsGod: r.believesPlayerIsGod,
         isSelected: r.id === this.selectedId,
-        isNearby:
-          this.playerMode === 'human' &&
-          distance2D(this.worldRef.player.x, this.worldRef.player.z, r.x, r.z) <= 6.5,
+        isNearby: this.playerMode === 'human' && distPlayer <= 6.5,
       });
     }
     this.callbacks.onProjections(items);
@@ -714,27 +911,85 @@ export class LivingWorldEngine {
     this.updatePlayerMovement(dt);
 
     const frozen = this.worldRef.settings.freezeAllResidents;
+    const interiorLayout = this.activeInteriorId ? this.interiorCache.get(this.activeInteriorId) : null;
+    let indoorSlotIdx = 0;
     for (const r of this.worldRef.residents) {
       const rig = this.residentRigs.get(r.id);
       if (!rig) continue;
-      const dx = r.x - rig.root.position.x;
-      const dz = r.z - rig.root.position.z;
-      const dist = Math.hypot(dx, dz);
-      rig.root.position.x = THREE.MathUtils.damp(rig.root.position.x, r.x, 9, dt);
-      rig.root.position.z = THREE.MathUtils.damp(rig.root.position.z, r.z, 9, dt);
-      rig.root.rotation.y = r.heading;
-      this.animateRig(
-        rig,
-        !frozen && dist > 0.04,
-        r.speechTimer > 0,
-        this.elapsed * 9 + rig.baseBobPhase,
-        this.worldRef.settings.gravity,
-        dt
-      );
+      if (interiorLayout) {
+        const insideHere = r.currentLocationId === this.activeInteriorId;
+        rig.root.visible = insideHere;
+        if (!insideHere) continue;
+        const slot = interiorLayout.residentSlots[indoorSlotIdx % interiorLayout.residentSlots.length];
+        indoorSlotIdx += 1;
+        rig.root.position.x = THREE.MathUtils.damp(rig.root.position.x, slot.x, 8, dt);
+        rig.root.position.z = THREE.MathUtils.damp(rig.root.position.z, slot.z, 8, dt);
+        rig.root.rotation.y = slot.heading;
+        this.animateRig(rig, false, r.speechTimer > 0, this.elapsed * 8 + rig.baseBobPhase, 'normal', dt);
+      } else {
+        rig.root.visible = true;
+        const dx = r.x - rig.root.position.x;
+        const dz = r.z - rig.root.position.z;
+        const dist = Math.hypot(dx, dz);
+        rig.root.position.x = THREE.MathUtils.damp(rig.root.position.x, r.x, 9, dt);
+        rig.root.position.z = THREE.MathUtils.damp(rig.root.position.z, r.z, 9, dt);
+        rig.root.rotation.y = r.heading;
+        this.animateRig(
+          rig,
+          !frozen && dist > 0.04,
+          r.speechTimer > 0,
+          this.elapsed * 9 + rig.baseBobPhase,
+          this.worldRef.settings.gravity,
+          dt
+        );
+      }
+    }
+
+    // Active social conversation arc between two residents
+    if (this.activeConversation) {
+      const rigA = this.residentRigs.get(this.activeConversation.aId);
+      const rigB = this.residentRigs.get(this.activeConversation.bId);
+      if (rigA && rigB && rigA.root.visible && rigB.root.visible) {
+        const attr = this.talkArcLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+        const p0 = rigA.root.position;
+        const p2 = rigB.root.position;
+        const midX = (p0.x + p2.x) / 2;
+        const midZ = (p0.z + p2.z) / 2;
+        const dist = Math.hypot(p2.x - p0.x, p2.z - p0.z);
+        const arcH = 2.6 + Math.min(3.5, dist * 0.25) + Math.sin(this.elapsed * 5) * 0.14;
+        for (let i = 0; i <= 16; i += 1) {
+          const t = i / 16;
+          const x = THREE.MathUtils.lerp(p0.x, p2.x, t);
+          const z = THREE.MathUtils.lerp(p0.z, p2.z, t);
+          const y = 2.1 + Math.sin(t * Math.PI) * (arcH - 1.5);
+          attr.setXYZ(i, x, y, z);
+        }
+        void midX;
+        void midZ;
+        attr.needsUpdate = true;
+        this.talkArcLine.visible = true;
+      } else {
+        this.talkArcLine.visible = false;
+      }
+    } else {
+      this.talkArcLine.visible = false;
     }
 
     if (this.playerMode === 'god') {
       this.controls.update();
+    }
+
+    const activeGuide = this.worldRef.activeGuide;
+    if (!this.activeInteriorId && activeGuide && activeGuide.mode === 'lead') {
+      const dest = getLocationById(activeGuide.destinationId);
+      this.guideBeacon.visible = true;
+      this.guideBeacon.position.set(dest.x, 0.14, dest.z);
+      const pulse = 1 + Math.sin(this.elapsed * 4) * 0.14;
+      this.guideBeacon.scale.set(pulse, pulse, 1);
+      (this.guideBeacon.material as THREE.MeshBasicMaterial).opacity =
+        0.55 + Math.sin(this.elapsed * 4) * 0.25;
+    } else {
+      this.guideBeacon.visible = false;
     }
 
     if (this.worldRef.settings.activeShake > 0.05) {

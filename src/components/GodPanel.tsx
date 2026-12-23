@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   GRAVITY_LABELS,
   SEASON_LABELS,
@@ -6,6 +6,7 @@ import {
   WEATHER_LABELS,
   getLocationById,
 } from '../world/config';
+import { SocialNetworkPanel } from './SocialNetworkPanel';
 import { formatBeliefLabel, formatWorldClock } from '../world/simulation';
 import type {
   GravityMode,
@@ -27,12 +28,13 @@ interface GodPanelProps {
   onTriggerEvent: (text: string, kind: 'event' | 'miracle' | 'sky_voice' | 'reveal_all') => Promise<void>;
   onSelectResident: (id: string) => void;
   onGenerateResident: (hint: string) => Promise<void>;
-  onTriggerAutoTick: () => Promise<void>;
+  onTriggerAutoTick: (aId?: string, bId?: string) => Promise<void>;
   onExportWorld: () => void;
   onResetWorld: () => void;
+  initialTab?: PanelTab;
 }
 
-type PanelTab = 'world' | 'events' | 'residents' | 'logs';
+export type PanelTab = 'world' | 'social' | 'events' | 'residents' | 'logs';
 
 export function GodPanel({
   world,
@@ -46,8 +48,12 @@ export function GodPanel({
   onTriggerAutoTick,
   onExportWorld,
   onResetWorld,
+  initialTab = 'world',
 }: GodPanelProps) {
-  const [tab, setTab] = useState<PanelTab>('world');
+  const [tab, setTab] = useState<PanelTab>(initialTab);
+  useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
   const [eventText, setEventText] = useState('');
   const [skyVoiceText, setSkyVoiceText] = useState('');
   const [newResidentHint, setNewResidentHint] = useState('');
@@ -81,9 +87,10 @@ export function GodPanel({
       </div>
 
       {/* Tabs */}
-      <div className="grid grid-cols-4 gap-1 p-2 border-b border-[#263140] bg-[#10161e]">
+      <div className="grid grid-cols-5 gap-1 p-2 border-b border-[#263140] bg-[#10161e]">
         {([
           ['world', 'جهان'],
+          ['social', 'روابط'],
           ['events', 'معجزه'],
           ['residents', 'ساکنان'],
           ['logs', 'وقایع'],
@@ -92,7 +99,7 @@ export function GodPanel({
             key={key}
             type="button"
             onClick={() => setTab(key)}
-            className={`cursor-pointer min-h-[38px] rounded-lg text-xs font-bold transition-colors ${
+            className={`cursor-pointer min-h-[36px] rounded-lg text-[11px] font-bold transition-colors ${
               tab === key
                 ? 'bg-[#e0a84b] text-[#141b24]'
                 : 'text-[#aeb9c6] hover:text-[#f4f0e8] hover:bg-[#1a2431]'
@@ -310,6 +317,17 @@ export function GodPanel({
               </button>
             </div>
           </>
+        )}
+
+        {tab === 'social' && (
+          <SocialNetworkPanel
+            residents={residents}
+            rumors={world.rumors ?? []}
+            groups={world.groups ?? []}
+            busy={busy}
+            onSelectResident={onSelectResident}
+            onStartDialogue={(a, b) => onTriggerAutoTick(a, b)}
+          />
         )}
 
         {tab === 'events' && (

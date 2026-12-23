@@ -80,8 +80,30 @@ service cloud.firestore {
         data.logs is list &&
         data.logs.size() <= 60 &&
         (data.logs.size() == 0 || data.logs[0] is map) &&
+        (!('rumors' in data) || (data.rumors is list && data.rumors.size() <= 20)) &&
+        (!('groups' in data) || (data.groups is list && data.groups.size() <= 12)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: WorldPhoto (compressed JPEG thumbnail <= 180KB)
+    function isValidWorldPhoto(data, userId) {
+      return data is map &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isStringBounded(data.caption, 1, 200) &&
+        isStringBounded(data.photographerId, 1, 80) &&
+        isStringBounded(data.photographerName, 1, 80) &&
+        isStringBounded(data.locationName, 1, 80) &&
+        isStringBounded(data.dataUrl, 20, 180000) &&
+        data.dataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,.*') &&
+        data.day is int &&
+        data.day >= 1 &&
+        data.day <= 100000 &&
+        (data.timeMinutes is int || data.timeMinutes is float) &&
+        data.timeMinutes >= 0 &&
+        data.timeMinutes < 1440 &&
+        data.createdAt is timestamp;
     }
 
     // Private PII-isolated user profile: /users/{userId}/private/profile
@@ -124,7 +146,7 @@ service cloud.firestore {
         incoming().keys().hasOnly([
           'ownerId', 'schemaVersion', 'townName', 'day', 'timeMinutes',
           'residentCount', 'settings', 'player', 'recentEvents',
-          'residents', 'logs', 'createdAt', 'updatedAt'
+          'residents', 'logs', 'rumors', 'groups', 'createdAt', 'updatedAt'
         ]) &&
         isValidWorldSnapshot(incoming(), userId) &&
         incoming().createdAt == request.time &&
@@ -140,11 +162,35 @@ service cloud.firestore {
         (
           incoming().diff(existing()).affectedKeys().hasOnly([
             'schemaVersion', 'townName', 'day', 'timeMinutes', 'residentCount',
-            'settings', 'player', 'recentEvents', 'residents', 'logs', 'updatedAt'
+            'settings', 'player', 'recentEvents', 'residents', 'logs', 'rumors', 'groups', 'updatedAt'
           ])
         );
 
       allow delete: if isValidId(userId) && isValidId(worldId) && isVerifiedOwner(userId);
+
+      // Compressed captured photos subcollection: /users/{userId}/worlds/{worldId}/photos/{photoId}
+      match /photos/{photoId} {
+        allow get: if isValidId(userId) && isValidId(worldId) && isValidId(photoId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) &&
+          isValidId(worldId) &&
+          isValidId(photoId) &&
+          isVerifiedOwner(userId) &&
+          incoming().keys().hasAll([
+            'ownerId', 'caption', 'photographerId', 'photographerName',
+            'locationName', 'dataUrl', 'day', 'timeMinutes', 'createdAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'ownerId', 'caption', 'photographerId', 'photographerName',
+            'locationName', 'dataUrl', 'day', 'timeMinutes', 'createdAt'
+          ]) &&
+          isValidWorldPhoto(incoming(), userId) &&
+          incoming().createdAt == request.time;
+
+        allow update: if false;
+        allow delete: if isValidId(userId) && isValidId(worldId) && isValidId(photoId) && isVerifiedOwner(userId);
+      }
     }
   }
 }

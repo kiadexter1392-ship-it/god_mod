@@ -11,12 +11,12 @@ export function WorldLabelsOverlay({ projections, playerMode, onSelect }: WorldL
     <div className="fixed inset-0 z-10 pointer-events-none overflow-hidden" dir="rtl">
       {projections.map((p) => {
         if (!p.visible || p.y < 96) return null;
-        const padX = p.speech ? 112 : 52;
+        const padX = p.speech ? 116 : 52;
         const safeLeft = Math.max(padX, Math.min(window.innerWidth - padX, p.x));
         return (
           <div
             key={p.id}
-            className="absolute -translate-x-1/2 -translate-y-full pointer-events-auto"
+            className="absolute -translate-x-1/2 -translate-y-full pointer-events-auto flex flex-col items-center"
             style={{
               left: `${safeLeft}px`,
               top: `${p.y}px`,
@@ -24,7 +24,7 @@ export function WorldLabelsOverlay({ projections, playerMode, onSelect }: WorldL
             }}
           >
             {p.speech && (
-              <div className="mb-1.5 max-w-[190px] sm:max-w-[230px] rounded-xl bg-[#f7f3eb] text-[#17202b] border border-[#243040]/25 px-2.5 py-1.5 text-[11px] sm:text-xs font-medium leading-relaxed shadow-[0_6px_16px_rgba(12,18,26,0.22)] text-right">
+              <div className="mb-1.5 min-w-[148px] max-w-[210px] sm:max-w-[240px] w-max rounded-xl bg-[#f7f3eb] text-[#17202b] border border-[#243040]/25 px-2.5 py-1.5 text-[11px] sm:text-xs font-medium leading-relaxed shadow-[0_6px_16px_rgba(12,18,26,0.22)] text-right">
                 {p.speech}
               </div>
             )}

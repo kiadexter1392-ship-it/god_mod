@@ -1,23 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { Mic } from 'lucide-react';
+import { Backpack, Camera, DoorOpen, LogOut, Mic, Network, X } from 'lucide-react';
+import { BagAndAlbumModal } from './components/BagAndAlbumModal';
 import { CloudSyncButton, type SyncStatus } from './components/CloudSyncButton';
-import { GodPanel } from './components/GodPanel';
+import { GodPanel, type PanelTab } from './components/GodPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ResidentDrawer } from './components/ResidentDrawer';
 import { VirtualJoystick } from './components/VirtualJoystick';
 import { WorldLabelsOverlay } from './components/WorldLabelsOverlay';
 import {
   computeWorldSyncHash,
+  deletePhotoFromCloud,
   ensureUserProfile,
+  loadPhotosFromCloud,
   loadWorldFromCloud,
   saveWorldToCloud,
   subscribeToCloudWorld,
+  uploadPhotoToCloud,
 } from './lib/cloudSync';
 import { auth, googleProvider } from './lib/firebase';
 import {
   SEASON_LABELS,
   WEATHER_LABELS,
+  WORLD_LOCATIONS,
   WORLD_STORAGE_KEY,
   createInitialWorldState,
   getLocationById,
@@ -26,13 +31,19 @@ import {
   broadcastWorldEvent,
   checkServerHealth,
   generateNewResident,
+  giveItemToResident,
   runAutonomousTick,
   sendChatToResident,
 } from './world/api';
 import { LivingWorldEngine } from './world/engine';
+import { isEnterableLocation } from './world/interiors';
 import {
+  addCapturedPhoto,
+  addInventoryItem,
+  addOrMergeRumor,
   advanceWorldClock,
   appendLog,
+  applyGoalUpdate,
   applyRelationshipDelta,
   createMemoryItem,
   deserializeWorld,
@@ -42,12 +53,19 @@ import {
   isResidentAtTarget,
   pickNextAutonomousDestination,
   pushMemory,
+  removeInventoryItem,
   serializeWorld,
+  spreadRumorBetween,
   stepResidentMovement,
+  updateRelationEdge,
+  upsertSocialGroup,
   wipeGodAwareness,
 } from './world/simulation';
 import type {
+  CapturedPhoto,
   ChatMessage,
+  ExecutedAction,
+  InventoryItem,
   LocationId,
   PlayerAvatar,
   PlayerMode,
@@ -56,6 +74,30 @@ import type {
   WorldSettings,
   WorldState,
 } from './world/types';
+
+function playShutterClick() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const bufferSize = Math.floor(ctx.sampleRate * 0.06);
+    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i += 1) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.01));
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const gain = ctx.createGain();
+    gain.gain.value = 0.25;
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    src.start();
+    src.onended = () => void ctx.close();
+  } catch {
+    // Audio unavailable
+  }
+}
 
 function loadInitialWorld(): WorldState {
   const saved = deserializeWorld(localStorage.getItem(WORLD_STORAGE_KEY));
@@ -81,6 +123,14 @@ export default function App() {
   const [selectedResidentId, setSelectedResidentId] = useState<string | null>(null);
   const [autoStartVoice, setAutoStartVoice] = useState<boolean>(false);
   const [godPanelOpen, setGodPanelOpen] = useState<boolean>(false);
+  const [godPanelTab, setGodPanelTab] = useState<PanelTab>('world');
+  const [activeInterior, setActiveInterior] = useState<LocationId | null>(null);
+  const [bagOpen, setBagOpen] = useState<boolean>(false);
+  const [bagInitialTab, setBagInitialTab] = useState<'bag' | 'photos'>('photos');
+  const [givingBusy, setGivingBusy] = useState<boolean>(false);
+  const [cloudPhotoIds, setCloudPhotoIds] = useState<Set<string>>(() => new Set());
+  const [cameraFlash, setCameraFlash] = useState<boolean>(false);
+  const [recentPhoto, setRecentPhoto] = useState<CapturedPhoto | null>(null);
   const [projections, setProjections] = useState<ResidentProjection[]>([]);
   const [chatBusy, setChatBusy] = useState<boolean>(false);
   const [tickBusy, setTickBusy] = useState<boolean>(false);
@@ -89,6 +139,9 @@ export default function App() {
   const [hasServerKey, setHasServerKey] = useState<boolean>(true);
   const [isTouchDevice, setIsTouchDevice] = useState<boolean>(false);
   const nextMoveAtRef = useRef<Record<string, number>>({});
+  const lastGuideCalloutRef = useRef<number>(0);
+  const arrivingGuideRef = useRef<boolean>(false);
+  const dialogueTimersRef = useRef<number[]>([]);
   const tickBusyRef = useRef<boolean>(false);
   tickBusyRef.current = tickBusy;
   const selectedResidentIdRef = useRef<string | null>(null);
@@ -151,23 +204,41 @@ export default function App() {
       if (!user) {
         setSyncStatus('offline');
         setLastSyncedLabel(null);
+        setCloudPhotoIds(new Set());
         return;
       }
 
       setSyncStatus('saving');
       try {
         await ensureUserProfile(user);
-        const remote = await loadWorldFromCloud(user);
+        const [remote, remotePhotos] = await Promise.all([
+          loadWorldFromCloud(user),
+          loadPhotosFromCloud(user),
+        ]);
+        if (remotePhotos.length > 0) {
+          setCloudPhotoIds(new Set(remotePhotos.map((p) => p.id)));
+        }
+        const mergePhotos = (local: CapturedPhoto[] = []): CapturedPhoto[] => {
+          const map = new Map<string, CapturedPhoto>();
+          for (const p of remotePhotos) map.set(p.id, p);
+          for (const p of local) if (!map.has(p.id)) map.set(p.id, p);
+          return Array.from(map.values())
+            .sort((a, b) => (b.day * 1440 + b.timeMinutes) - (a.day * 1440 + a.timeMinutes))
+            .slice(0, 24);
+        };
         if (remote) {
           lastSavedHashRef.current = computeWorldSyncHash(remote.world);
           lastCloudWriteMsRef.current = remote.updatedAtMs;
-          setWorld(remote.world);
+          setWorld((prev) => ({ ...remote.world, photos: mergePhotos(prev.photos) }));
           setLastSyncedLabel(formatWorldClock(remote.world.settings.timeMinutes));
           setSyncStatus('synced');
         } else {
           const ts = await saveWorldToCloud(user, worldRef.current);
           lastSavedHashRef.current = computeWorldSyncHash(worldRef.current);
           lastCloudWriteMsRef.current = ts;
+          if (remotePhotos.length > 0) {
+            setWorld((prev) => ({ ...prev, photos: mergePhotos(prev.photos) }));
+          }
           setLastSyncedLabel(formatWorldClock(worldRef.current.settings.timeMinutes));
           setSyncStatus('synced');
         }
@@ -180,7 +251,7 @@ export default function App() {
           if (remoteHash === lastSavedHashRef.current) return;
           lastSavedHashRef.current = remoteHash;
           lastCloudWriteMsRef.current = updatedAtMs;
-          setWorld(remoteWorld);
+          setWorld((prev) => ({ ...remoteWorld, photos: prev.photos ?? [] }));
           setLastSyncedLabel(formatWorldClock(remoteWorld.settings.timeMinutes));
           setSyncStatus('synced');
         });
@@ -308,40 +379,224 @@ export default function App() {
     engineRef.current?.syncWorld(world, playerMode, selectedResidentId);
   }, [world, playerMode, selectedResidentId]);
 
-  // Fast living simulation loop (clock + brisk resident roaming + non-stop autonomous schedule)
+  // Switch between BamShahr exterior and furnished 3D building interiors
+  useEffect(() => {
+    engineRef.current?.setActiveInterior(activeInterior);
+  }, [activeInterior]);
+
+  // Cleanup any queued multi-turn dialogue playback timers on unmount
+  useEffect(() => {
+    return () => {
+      for (const t of dialogueTimersRef.current) window.clearTimeout(t);
+      dialogueTimersRef.current = [];
+    };
+  }, []);
+
+  // Fast living simulation loop (clock + goal-driven movement + real lead/follow/wait physics)
   useEffect(() => {
     const dt = 0.12;
     const id = window.setInterval(() => {
       const now = Date.now();
+      let arrivedGuide: { residentId: string; destinationId: LocationId; reason: string } | null = null;
+
       setWorld((prev) => {
         const nextSettings = advanceWorldClock(prev.settings, dt);
+        const guide = prev.activeGuide ?? null;
+        let nextGuide = guide;
+        const activeChatId = selectedResidentIdRef.current;
+
         const nextResidents = prev.residents.map((r) => {
+          // 1) Active Lead Guide ("دنبالم بیا"): guide walks ahead & ACTUALLY waits if player falls behind
+          if (guide && guide.mode === 'lead' && guide.residentId === r.id) {
+            const dest = getLocationById(guide.destinationId);
+            const playerDistToGuide = distance2D(prev.player.x, prev.player.z, r.x, r.z);
+            const guideDistToDest = distance2D(r.x, r.z, dest.x, dest.z);
+            const playerDistToDest = distance2D(prev.player.x, prev.player.z, dest.x, dest.z);
+
+            if (guideDistToDest <= Math.max(3.2, dest.radius * 0.55) && playerDistToDest <= Math.max(6.2, dest.radius * 0.9)) {
+              arrivedGuide = {
+                residentId: r.id,
+                destinationId: guide.destinationId,
+                reason: guide.reason,
+              };
+              nextGuide = null;
+              return {
+                ...r,
+                currentLocationId: guide.destinationId,
+                targetLocationId: guide.destinationId,
+                activityState: 'waiting_player' as const,
+                actionLabel: `به ${dest.name} رسید و منتظر توست`,
+                speechTimer: Math.max(0, r.speechTimer - dt),
+              };
+            }
+
+            if (playerDistToGuide > 7.5) {
+              const calloutDue = now - lastGuideCalloutRef.current > 8000;
+              if (calloutDue) lastGuideCalloutRef.current = now;
+              return stepResidentMovement(
+                {
+                  ...r,
+                  targetLocationId: guide.destinationId,
+                  activityState: 'leading_player',
+                  heading: Math.atan2(prev.player.x - r.x, prev.player.z - r.z),
+                  ...(calloutDue
+                    ? { lastSpeech: `بیا دیگه، دارم سمت ${dest.name} می‌رم!`, speechTimer: 4.5 }
+                    : {}),
+                },
+                dt,
+                nextSettings.freezeAllResidents,
+                nextSettings.gravity,
+                { holdPosition: true }
+              );
+            }
+
+            return stepResidentMovement(
+              {
+                ...r,
+                targetLocationId: guide.destinationId,
+                activityState: 'leading_player',
+                actionLabel: `در حال راهنمایی تو به ${dest.name}`,
+              },
+              dt,
+              nextSettings.freezeAllResidents,
+              nextSettings.gravity,
+              { customTarget: { x: dest.x, z: dest.z, stopRadius: 2.2 }, speedScale: 0.92 }
+            );
+          }
+
+          // 2) Active Follow Mode: resident actually walks with/behind player
+          if (guide && guide.mode === 'follow' && guide.residentId === r.id) {
+            return stepResidentMovement(
+              {
+                ...r,
+                activityState: 'following_player',
+                actionLabel: `همراه تو در حال حرکت است`,
+              },
+              dt,
+              nextSettings.freezeAllResidents,
+              nextSettings.gravity,
+              {
+                customTarget: { x: prev.player.x, z: prev.player.z, stopRadius: 2.8 },
+                speedScale: 1.05,
+              }
+            );
+          }
+
+          // 3) Waiting for player or actively chatting in drawer: hold position & face player
+          if (r.activityState === 'waiting_player' || r.id === activeChatId) {
+            const pDist = distance2D(r.x, r.z, prev.player.x, prev.player.z);
+            const heading = pDist < 12 ? Math.atan2(prev.player.x - r.x, prev.player.z - r.z) : r.heading;
+            return stepResidentMovement(
+              { ...r, heading },
+              dt,
+              nextSettings.freezeAllResidents,
+              nextSettings.gravity,
+              { holdPosition: true }
+            );
+          }
+
+          // 4) Normal goal-driven autonomous movement
           let current = stepResidentMovement(r, dt, nextSettings.freezeAllResidents, nextSettings.gravity);
           if (!nextSettings.freezeAllResidents && isResidentAtTarget(current)) {
             const readyAt = nextMoveAtRef.current[current.id];
             if (!readyAt) {
-              // Brief natural stop before heading to a new spot
-              nextMoveAtRef.current[current.id] = now + 2600 + Math.random() * 2800;
+              nextMoveAtRef.current[current.id] = now + 5200 + Math.random() * 4200;
             } else if (now >= readyAt) {
               const nextDest = pickNextAutonomousDestination(current, prev.residents, nextSettings.timeMinutes);
-              const nextLoc = getLocationById(nextDest);
               nextMoveAtRef.current[current.id] = 0;
-              current = {
-                ...current,
-                targetLocationId: nextDest,
-                actionLabel: `در حال رفتن به ${nextLoc.name}`,
-              };
+              if (nextDest !== current.targetLocationId) {
+                const nextLoc = getLocationById(nextDest);
+                current = {
+                  ...current,
+                  targetLocationId: nextDest,
+                  activityState: 'walking',
+                  actionLabel: current.activeGoal?.title
+                    ? `برای «${current.activeGoal.title}» به ${nextLoc.name} می‌رود`
+                    : `در حال رفتن به ${nextLoc.name}`,
+                };
+              }
             }
           } else if (nextMoveAtRef.current[current.id]) {
             nextMoveAtRef.current[current.id] = 0;
           }
           return current;
         });
-        return { ...prev, settings: nextSettings, residents: nextResidents };
+
+        return { ...prev, settings: nextSettings, residents: nextResidents, activeGuide: nextGuide };
       });
+
+      if (arrivedGuide && !arrivingGuideRef.current) {
+        const info = arrivedGuide as { residentId: string; destinationId: LocationId; reason: string };
+        const destName = getLocationById(info.destinationId).name;
+        arrivingGuideRef.current = true;
+        showToast(`به ${destName} رسیدید!`);
+        setSelectedResidentId(info.residentId);
+        // Trigger a real arrival follow-up via Gemini API so the resident fulfills their promise!
+        window.setTimeout(() => {
+          const snap = worldRef.current;
+          const res = snap.residents.find((x) => x.id === info.residentId);
+          if (!res) {
+            arrivingGuideRef.current = false;
+            return;
+          }
+          void sendChatToResident({
+            world: {
+              townName: snap.townName,
+              settings: snap.settings,
+              player: snap.player,
+              recentEvents: snap.recentEvents,
+            },
+            resident: res,
+            message: `با هم رسیدیم به ${destName}. (دلیل آمدن: ${info.reason || 'کاری که گفتی'}). همین الان کار عملی که قول داده بودی را انجام بده!`,
+            actionType: 'talk',
+            playerMode: 'human',
+          })
+            .then((reply) => {
+              const executed = reply.executedAction;
+              let actionLabel: string | undefined;
+              let photoDataUrl: string | undefined;
+              if (executed && executed.type !== 'none') {
+                const outcome = executeActionRef.current(res.id, executed);
+                actionLabel = outcome.label;
+                photoDataUrl = outcome.photoDataUrl;
+              }
+              const botMsg: ChatMessage = {
+                id: `msg-arr-${Date.now()}`,
+                role: 'resident',
+                speakerName: res.name,
+                text: reply.reply,
+                innerThought: reply.innerThought,
+                action: reply.action,
+                executedActionLabel: actionLabel,
+                photoDataUrl,
+                timeLabel: formatWorldClock(worldRef.current.settings.timeMinutes),
+              };
+              setWorld((p) => ({
+                ...p,
+                residents: p.residents.map((rr) =>
+                  rr.id === res.id
+                    ? {
+                        ...rr,
+                        innerThought: reply.innerThought || rr.innerThought,
+                        lastSpeech: reply.reply,
+                        speechTimer: 9,
+                        chatHistory: [...rr.chatHistory, botMsg],
+                      }
+                    : rr
+                ),
+              }));
+            })
+            .catch(() => {
+              // Silent fallback if arrival call hits rate limit
+            })
+            .finally(() => {
+              arrivingGuideRef.current = false;
+            });
+        }, 350);
+      }
     }, 120);
     return () => window.clearInterval(id);
-  }, []);
+  }, [showToast]);
 
   const triggerAutonomousTick = useCallback(
     async (forcedAId?: string, forcedBId?: string) => {
@@ -381,10 +636,25 @@ export default function App() {
             settings: snapshot.settings,
             player: snapshot.player,
             recentEvents: snapshot.recentEvents,
+            rumors: snapshot.rumors,
+            groups: snapshot.groups,
           },
           resident,
           partner
         );
+
+        const turns =
+          partner && Array.isArray(res.dialogueTurns) && res.dialogueTurns.length > 0
+            ? res.dialogueTurns
+            : partner && res.partnerSpeech
+              ? [
+                  { speakerId: resident.id, text: res.speech },
+                  { speakerId: partner.id, text: res.partnerSpeech },
+                ]
+              : [];
+
+        const firstTurnSpeaker = turns[0]?.speakerId;
+        const firstTurnText = turns[0]?.text ?? res.speech;
 
         setWorld((prev) => {
           const day = prev.settings.day;
@@ -400,29 +670,46 @@ export default function App() {
               });
               const nextRelations = { ...updated.relations };
               if (partner && res.partnerId) {
-                const currScore = nextRelations[partner.id]?.score ?? 50;
-                nextRelations[partner.id] = {
-                  score: Math.max(-100, Math.min(100, currScore + (res.relationDelta ?? 0))),
-                  note: res.relationNote || nextRelations[partner.id]?.note || 'گفتگو کردند',
-                };
+                nextRelations[partner.id] = updateRelationEdge(
+                  nextRelations[partner.id],
+                  res.relationDelta ?? 0,
+                  res.relationNote,
+                  res.trustDelta ?? 0,
+                  res.suspicionDelta ?? 0
+                );
               }
               return {
                 ...updated,
                 relations: nextRelations,
+                activeGoal: applyGoalUpdate(updated.activeGoal, res.goalUpdate, res.destinationId),
                 innerThought: res.innerThought || updated.innerThought,
-                lastSpeech: res.speech || updated.lastSpeech,
-                speechTimer: res.speech ? 8.5 : updated.speechTimer,
+                lastSpeech: firstTurnSpeaker === resident!.id || !firstTurnSpeaker ? (firstTurnText || updated.lastSpeech) : updated.lastSpeech,
+                speechTimer: firstTurnText ? 8.5 : updated.speechTimer,
                 lastThoughtAt: Date.now(),
                 memories: res.memoryToAdd
                   ? pushMemory(updated.memories, createMemoryItem(res.memoryToAdd, day, time, partner ? 'resident' : 'life', 5))
                   : updated.memories,
               };
             }
-            if (partner && r.id === partner.id && res.partnerSpeech) {
+            if (partner && r.id === partner.id) {
+              const nextRelations = { ...r.relations };
+              nextRelations[resident!.id] = updateRelationEdge(
+                nextRelations[resident!.id],
+                Math.round((res.relationDelta ?? 0) * 0.85),
+                res.relationNote,
+                Math.round((res.trustDelta ?? 0) * 0.85),
+                Math.round((res.suspicionDelta ?? 0) * 0.85)
+              );
               return {
                 ...r,
-                lastSpeech: res.partnerSpeech,
-                speechTimer: 8.5,
+                relations: nextRelations,
+                lastSpeech:
+                  firstTurnSpeaker === partner.id
+                    ? firstTurnText
+                    : turns.length === 0 && res.partnerSpeech
+                      ? res.partnerSpeech
+                      : r.lastSpeech,
+                speechTimer: firstTurnSpeaker === partner.id || (turns.length === 0 && res.partnerSpeech) ? 8.5 : r.speechTimer,
                 lastThoughtAt: Date.now(),
                 memories: res.partnerMemoryToAdd
                   ? pushMemory(r.memories, createMemoryItem(res.partnerMemoryToAdd, day, time, 'resident', 5))
@@ -432,24 +719,134 @@ export default function App() {
             return r;
           });
 
-          const nextLogs = appendLog(prev.logs, {
+          let nextRumors = prev.rumors ?? [];
+          let nextGroups = prev.groups ?? [];
+          let nextLogs = prev.logs;
+
+          if (partner && res.rumorSpreadId) {
+            const targetRumor = nextRumors.find((rm) => rm.id === res.rumorSpreadId);
+            if (targetRumor && !targetRumor.knownBy.includes(partner.id)) {
+              nextRumors = spreadRumorBetween(nextRumors, res.rumorSpreadId, partner.id);
+              nextLogs = appendLog(nextLogs, {
+                day,
+                timeMinutes: time,
+                type: 'rumor',
+                actorName: resident!.name,
+                secondaryName: partner.name,
+                text: `شایعه به گوش ${partner.name} رسید: «${targetRumor.text}»`,
+              });
+            }
+          }
+
+          if (res.rumorToCreate?.text?.trim()) {
+            const knownBy = partner ? [resident!.id, partner.id] : [resident!.id];
+            nextRumors = addOrMergeRumor(nextRumors, {
+              text: res.rumorToCreate.text,
+              originName: resident!.name,
+              kind: res.rumorToCreate.kind,
+              credibility: res.rumorToCreate.credibility,
+              intensity: res.rumorToCreate.intensity,
+              knownBy,
+              day,
+              timeMinutes: time,
+            });
+            nextLogs = appendLog(nextLogs, {
+              day,
+              timeMinutes: time,
+              type: 'rumor',
+              actorName: resident!.name,
+              text: `شایعه جدید در شهر: «${res.rumorToCreate.text}»`,
+            });
+          }
+
+          if (res.groupUpdate?.name?.trim() && res.groupUpdate.memberIds.length >= 2) {
+            nextGroups = upsertSocialGroup(nextGroups, {
+              name: res.groupUpdate.name,
+              description: res.groupUpdate.description,
+              mood: res.groupUpdate.mood,
+              memberIds: res.groupUpdate.memberIds,
+              day,
+            });
+            nextLogs = appendLog(nextLogs, {
+              day,
+              timeMinutes: time,
+              type: 'group',
+              actorName: resident!.name,
+              text: `گروه/ائتلاف «${res.groupUpdate.name}» شکل گرفت یا تغییر کرد: ${res.groupUpdate.description}`,
+            });
+          }
+
+          if (partner && res.conflictFlag) {
+            nextLogs = appendLog(nextLogs, {
+              day,
+              timeMinutes: time,
+              type: 'conflict',
+              actorName: resident!.name,
+              secondaryName: partner.name,
+              text: `تنش و اختلاف میان ${resident!.name} و ${partner.name}! (${res.relationNote || res.speech})`,
+            });
+          }
+
+          const transcript =
+            turns.length > 0
+              ? turns
+                  .map((t) => {
+                    const name = t.speakerId === partner?.id ? partner.name : resident!.name;
+                    return `${name}: «${t.text}»`;
+                  })
+                  .join(' · ')
+              : res.speech
+                ? `«${res.speech}»`
+                : res.action;
+
+          nextLogs = appendLog(nextLogs, {
             day,
             timeMinutes: time,
-            type: partner && res.partnerSpeech ? 'conversation' : 'thought',
+            type: partner && turns.length > 0 ? 'conversation' : 'thought',
             actorName: resident!.name,
-            secondaryName: partner && res.partnerSpeech ? partner.name : undefined,
-            text:
-              partner && res.partnerSpeech
-                ? `«${res.speech}» — ${partner.name}: «${res.partnerSpeech}»`
-                : res.speech
-                  ? `«${res.speech}»`
-                  : res.action,
+            secondaryName: partner && turns.length > 0 ? partner.name : undefined,
+            text: transcript,
             innerThought: res.innerThought,
           });
-          return { ...prev, residents: nextResidents, logs: nextLogs };
+
+          return {
+            ...prev,
+            residents: nextResidents,
+            logs: nextLogs,
+            rumors: nextRumors,
+            groups: nextGroups,
+          };
         });
 
-        if (forcedAId && forcedBId) {
+        // Animate golden 3D arc & step through multi-turn dialogue sequentially
+        if (partner && turns.length > 0) {
+          for (const t of dialogueTimersRef.current) window.clearTimeout(t);
+          dialogueTimersRef.current = [];
+          engineRef.current?.setActiveConversationPair(resident.id, partner.id);
+
+          turns.slice(1).forEach((turn, idx) => {
+            const timerId = window.setTimeout(() => {
+              setWorld((prev) => ({
+                ...prev,
+                residents: prev.residents.map((r) =>
+                  r.id === turn.speakerId ? { ...r, lastSpeech: turn.text, speechTimer: 6.5 } : r
+                ),
+              }));
+            }, (idx + 1) * 3200);
+            dialogueTimersRef.current.push(timerId);
+          });
+
+          const clearId = window.setTimeout(() => {
+            engineRef.current?.setActiveConversationPair(null, null);
+          }, turns.length * 3200 + 1800);
+          dialogueTimersRef.current.push(clearId);
+        }
+
+        if (partner && res.conflictFlag) {
+          showToast(`تنش بین ${resident.name} و ${partner.name}!`);
+        } else if (res.groupUpdate?.name) {
+          showToast(`گروه «${res.groupUpdate.name}» در بام‌شهر فعال شد.`);
+        } else if (forcedAId && forcedBId) {
           showToast(`گفتگوی ${resident.name} و ${partner?.name ?? ''} انجام شد.`);
         }
       } catch (err) {
@@ -580,6 +977,268 @@ export default function App() {
     showToast('ساکن از شهر حذف شد.');
   }, [showToast]);
 
+  const executeResidentAction = useCallback(
+    (residentId: string, action: ExecutedAction): { label?: string; photoDataUrl?: string; summary: string } => {
+      const snap = worldRef.current;
+      const res = snap.residents.find((r) => r.id === residentId);
+      if (!res || !action || action.type === 'none') {
+        return { summary: 'کاری انجام نشد.' };
+      }
+      const day = snap.settings.day;
+      const time = snap.settings.timeMinutes;
+
+      switch (action.type) {
+        case 'take_photo': {
+          playShutterClick();
+          setCameraFlash(true);
+          window.setTimeout(() => setCameraFlash(false), 260);
+          const dataUrl = engineRef.current?.captureResidentPhoto(residentId) ?? '';
+          const locName = getLocationById(res.currentLocationId).name;
+          const caption = action.photoCaption?.trim() || `عکس گرفته‌شده توسط ${res.name} در ${locName}`;
+          if (dataUrl) {
+            const newPhoto: CapturedPhoto = {
+              id: `photo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              dataUrl,
+              caption,
+              photographerId: res.id,
+              photographerName: res.name,
+              locationName: locName,
+              day,
+              timeMinutes: time,
+            };
+            setRecentPhoto(newPhoto);
+            if (cloudUser) {
+              uploadPhotoToCloud(cloudUser, newPhoto)
+                .then(() => {
+                  setCloudPhotoIds((prev) => new Set(prev).add(newPhoto.id));
+                })
+                .catch(() => {
+                  // Photo remains saved locally
+                });
+            }
+            setWorld((prev) => ({
+              ...prev,
+              photos: addCapturedPhoto(prev.photos, {
+                id: newPhoto.id,
+                dataUrl: newPhoto.dataUrl,
+                caption: newPhoto.caption,
+                photographerId: newPhoto.photographerId,
+                photographerName: newPhoto.photographerName,
+                locationName: newPhoto.locationName,
+                day: newPhoto.day,
+                timeMinutes: newPhoto.timeMinutes,
+              }),
+              player: {
+                ...prev.player,
+                inventory: addInventoryItem(prev.player.inventory, {
+                  name: `عکس: ${caption.slice(0, 32)}`,
+                  description: `ثبت‌شده با دوربین ${res.name} در ${locName}.`,
+                  fromName: res.name,
+                  day,
+                  timeMinutes: time,
+                  kind: 'photo',
+                }),
+              },
+              residents: prev.residents.map((rr) =>
+                rr.id === residentId && rr.activeGoal
+                  ? {
+                      ...rr,
+                      activityState: 'waiting_player',
+                      activeGoal: applyGoalUpdate(
+                        rr.activeGoal,
+                        { progress: Math.min(100, rr.activeGoal.progress + 35) },
+                        rr.currentLocationId
+                      ),
+                    }
+                  : rr
+              ),
+              logs: appendLog(prev.logs, {
+                day,
+                timeMinutes: time,
+                type: 'event',
+                actorName: res.name,
+                text: `واقعاً با دوربین عکس گرفت: «${caption}»`,
+              }),
+            }));
+            showToast(`${res.name} واقعاً از شما عکس گرفت!`);
+            return {
+              label: `عکس گرفته شد و در آلبوم ذخیره شد`,
+              photoDataUrl: dataUrl,
+              summary: `عکس واقعی از بازیکن گرفته شد و در آلبوم عکس ذخیره شد (${caption}).`,
+            };
+          }
+          return { summary: 'دوربین آماده نبود.' };
+        }
+
+        case 'lead_player': {
+          const destId = action.destinationId ?? 'plaza';
+          const dest = getLocationById(destId);
+          const reason = action.goalReason?.trim() || `همراهی با ${res.name}`;
+          setWorld((prev) => ({
+            ...prev,
+            activeGuide: {
+              residentId: res.id,
+              destinationId: destId,
+              reason,
+              mode: 'lead',
+            },
+            residents: prev.residents.map((rr) =>
+              rr.id === res.id
+                ? {
+                    ...rr,
+                    targetLocationId: destId,
+                    activityState: 'leading_player',
+                    actionLabel: `در حال راهنمایی شما به ${dest.name}`,
+                  }
+                : rr
+            ),
+          }));
+          showToast(`${res.name}: دنبالم بیا سمت ${dest.name}`);
+          return {
+            label: `در حال راهنمایی شما به ${dest.name}`,
+            summary: `راهنمایی به سمت ${dest.name} شروع شد؛ اگر بازیکن عقب بماند صبر می‌کنی.`,
+          };
+        }
+
+        case 'follow_player': {
+          setWorld((prev) => ({
+            ...prev,
+            activeGuide: {
+              residentId: res.id,
+              destinationId: res.currentLocationId,
+              reason: action.goalReason?.trim() || `همراهی با ${prev.player.name}`,
+              mode: 'follow',
+            },
+            residents: prev.residents.map((rr) =>
+              rr.id === res.id ? { ...rr, activityState: 'following_player' } : rr
+            ),
+          }));
+          showToast(`${res.name} اکنون همراه شما می‌آید.`);
+          return {
+            label: `در حال همراهی با شما`,
+            summary: 'همراهی با بازیکن فعال شد.',
+          };
+        }
+
+        case 'give_item': {
+          const itemName = action.itemName?.trim() || 'هدیه کوچک';
+          const itemDesc = action.itemDesc?.trim() || `توسط ${res.name} به شما داده شد.`;
+          const itemKind = action.itemKind ?? 'item';
+          setWorld((prev) => ({
+            ...prev,
+            player: {
+              ...prev.player,
+              inventory: addInventoryItem(prev.player.inventory, {
+                name: itemName,
+                description: itemDesc,
+                fromName: res.name,
+                day,
+                timeMinutes: time,
+                kind: itemKind,
+              }),
+            },
+            logs: appendLog(prev.logs, {
+              day,
+              timeMinutes: time,
+              type: 'event',
+              actorName: res.name,
+              text: `«${itemName}» را به ${prev.player.name} تحویل داد.`,
+            }),
+          }));
+          showToast(`دریافت کردید: ${itemName}`);
+          return {
+            label: `در کوله‌پشتی قرار گرفت: ${itemName}`,
+            summary: `شیء «${itemName}» به کوله‌پشتی بازیکن تحویل داده شد.`,
+          };
+        }
+
+        case 'trade_money': {
+          const delta = action.moneyDelta ?? 0;
+          if (!delta) return { summary: 'تراکنشی انجام نشد.' };
+          setWorld((prev) => ({
+            ...prev,
+            residents: prev.residents.map((rr) =>
+              rr.id === res.id ? { ...rr, money: Math.max(0, rr.money - delta) } : rr
+            ),
+          }));
+          const label = delta > 0 ? `${delta}$ به شما پرداخت شد` : `${Math.abs(delta)}$ بابت معامله پرداختید`;
+          showToast(label);
+          return { label, summary: label };
+        }
+
+        case 'start_goal': {
+          if (!action.goalTitle) return { summary: 'هدفی ثبت نشد.' };
+          const destId = action.destinationId ?? res.currentLocationId;
+          setWorld((prev) => ({
+            ...prev,
+            residents: prev.residents.map((rr) =>
+              rr.id === res.id
+                ? {
+                    ...rr,
+                    targetLocationId: destId,
+                    activityState: 'working',
+                    activeGoal: {
+                      title: action.goalTitle!,
+                      reason: action.goalReason || '',
+                      destinationId: destId,
+                      progress: action.goalProgress ?? 10,
+                      status: 'active',
+                    },
+                  }
+                : rr
+            ),
+          }));
+          return {
+            label: `هدف جدید: ${action.goalTitle}`,
+            summary: `هدف واقعی جدید ثبت شد: ${action.goalTitle}`,
+          };
+        }
+
+        case 'wait_here': {
+          setWorld((prev) => ({
+            ...prev,
+            residents: prev.residents.map((rr) =>
+              rr.id === res.id ? { ...rr, activityState: 'waiting_player' } : rr
+            ),
+          }));
+          return {
+            label: 'سر جایش منتظر شما می‌ماند',
+            summary: 'شخصیت سر جایش ایستاد و منتظر شماست.',
+          };
+        }
+
+        case 'walk_to': {
+          const destId = action.destinationId ?? res.currentLocationId;
+          const dest = getLocationById(destId);
+          setWorld((prev) => ({
+            ...prev,
+            residents: prev.residents.map((rr) =>
+              rr.id === res.id
+                ? {
+                    ...rr,
+                    targetLocationId: destId,
+                    activityState: 'walking',
+                    actionLabel: action.goalReason || `در حال رفتن به ${dest.name}`,
+                  }
+                : rr
+            ),
+          }));
+          return {
+            label: `حرکت به سمت ${dest.name}`,
+            summary: `شروع حرکت به سمت ${dest.name}.`,
+          };
+        }
+
+        default:
+          return { summary: 'کاری انجام نشد.' };
+      }
+    },
+    [showToast]
+  );
+
+  const executeActionRef = useRef(executeResidentAction);
+  executeActionRef.current = executeResidentAction;
+
   const handleSendMessage = useCallback(
     async (
       message: string,
@@ -619,6 +1278,8 @@ export default function App() {
             settings: snapshot.settings,
             player: snapshot.player,
             recentEvents: snapshot.recentEvents,
+            rumors: snapshot.rumors,
+            groups: snapshot.groups,
           },
           resident: { ...resident, chatHistory: [...resident.chatHistory, userEntry] },
           message,
@@ -627,6 +1288,14 @@ export default function App() {
           miracleDescription,
         });
 
+        let executedLabel: string | undefined;
+        let photoDataUrl: string | undefined;
+        if (reply.executedAction && reply.executedAction.type !== 'none') {
+          const outcome = executeResidentAction(resident.id, reply.executedAction);
+          executedLabel = outcome.label;
+          photoDataUrl = outcome.photoDataUrl;
+        }
+
         const botEntry: ChatMessage = {
           id: `msg-r-${Date.now()}`,
           role: 'resident',
@@ -634,6 +1303,8 @@ export default function App() {
           text: reply.reply,
           innerThought: reply.innerThought,
           action: reply.action,
+          executedActionLabel: executedLabel,
+          photoDataUrl,
           timeLabel: formatWorldClock(worldRef.current.settings.timeMinutes),
         };
 
@@ -653,7 +1324,10 @@ export default function App() {
               relationSummary: reply.relationSummary,
               mood: reply.mood,
               actionLabel: reply.action,
-              destinationId: reply.destinationId,
+              destinationId:
+                reply.executedAction?.type === 'wait_here' || reply.executedAction?.type === 'take_photo'
+                  ? r.targetLocationId
+                  : reply.destinationId,
             });
             return {
               ...updated,
@@ -701,7 +1375,7 @@ export default function App() {
         setChatBusy(false);
       }
     },
-    [selectedResidentId, chatBusy, playerMode, showToast]
+    [selectedResidentId, chatBusy, playerMode, showToast, executeResidentAction]
   );
 
   const handleLiveSpeech = useCallback((residentId: string, text: string) => {
@@ -839,10 +1513,22 @@ export default function App() {
             ...prev.logs,
           ].slice(0, 80);
 
+          const nextRumors = addOrMergeRumor(prev.rumors, {
+            text,
+            originName: kind === 'sky_voice' ? 'صدای آسمان' : kind === 'reveal_all' ? 'آشکارسازی بزرگ' : 'اهالی میدان',
+            kind: kind === 'event' ? 'gossip' : 'miracle',
+            credibility: kind === 'event' ? 75 : 92,
+            intensity: kind === 'event' ? 6 : 9,
+            knownBy: prev.residents.map((r) => r.id),
+            day,
+            timeMinutes: time,
+          });
+
           return {
             ...prev,
             residents: nextResidents,
             logs: nextLogs,
+            rumors: nextRumors,
             recentEvents: [...prev.recentEvents.slice(-5), text],
           };
         });
@@ -856,6 +1542,166 @@ export default function App() {
       }
     },
     [chatBusy, showToast]
+  );
+
+  const handleConsumeItem = useCallback(
+    (item: InventoryItem) => {
+      setWorld((prev) => ({
+        ...prev,
+        player: {
+          ...prev.player,
+          inventory: removeInventoryItem(prev.player.inventory, item.id),
+        },
+        logs: appendLog(prev.logs, {
+          day: prev.settings.day,
+          timeMinutes: prev.settings.timeMinutes,
+          type: 'event',
+          actorName: prev.player.name || 'شما',
+          text: `${item.name} را مصرف کرد.`,
+        }),
+      }));
+      showToast(`${item.name} مصرف شد.`);
+    },
+    [showToast]
+  );
+
+  const handleGiveItem = useCallback(
+    async (item: InventoryItem, residentId: string) => {
+      if (givingBusy) return;
+      const snapshot = worldRef.current;
+      const resident = snapshot.residents.find((r) => r.id === residentId);
+      if (!resident) return;
+      setGivingBusy(true);
+      setErrorMsg(null);
+      try {
+        const reply = await giveItemToResident({
+          world: {
+            townName: snapshot.townName,
+            settings: snapshot.settings,
+            player: snapshot.player,
+            recentEvents: snapshot.recentEvents,
+            rumors: snapshot.rumors,
+            groups: snapshot.groups,
+          },
+          resident,
+          item,
+          playerMode,
+        });
+
+        let executedLabel: string | undefined;
+        let photoDataUrl: string | undefined;
+        if (reply.executedAction && reply.executedAction.type !== 'none') {
+          const outcome = executeResidentAction(resident.id, reply.executedAction);
+          executedLabel = outcome.label;
+          photoDataUrl = outcome.photoDataUrl;
+        }
+
+        const timeLabel = formatWorldClock(worldRef.current.settings.timeMinutes);
+        const userEntry: ChatMessage = {
+          id: `gift-p-${Date.now()}`,
+          role: 'player',
+          speakerName: snapshot.player.name || 'شما',
+          text: `[تحویل شئ: ${item.name}]`,
+          timeLabel,
+        };
+        const botEntry: ChatMessage = {
+          id: `gift-r-${Date.now() + 1}`,
+          role: 'resident',
+          speakerName: resident.name,
+          text: reply.reply,
+          innerThought: reply.innerThought,
+          action: reply.action,
+          executedActionLabel: executedLabel,
+          photoDataUrl,
+          timeLabel,
+        };
+
+        setWorld((prev) => {
+          const day = prev.settings.day;
+          const time = prev.settings.timeMinutes;
+          const nextRumors = reply.rumorToCreate?.text
+            ? addOrMergeRumor(prev.rumors, {
+                text: reply.rumorToCreate.text,
+                originName: resident.name,
+                kind: reply.rumorToCreate.kind,
+                credibility: reply.rumorToCreate.credibility,
+                knownBy: [resident.id],
+                day,
+                timeMinutes: time,
+              })
+            : prev.rumors;
+
+          return {
+            ...prev,
+            rumors: nextRumors,
+            player: {
+              ...prev.player,
+              inventory: removeInventoryItem(prev.player.inventory, item.id),
+            },
+            residents: prev.residents.map((r) => {
+              if (r.id !== resident.id) return r;
+              const updated = applyRelationshipDelta(r, {
+                happinessDelta: reply.happinessDelta,
+                trustDelta: reply.trustDelta,
+                friendshipDelta: reply.friendshipDelta,
+                suspicionDelta: reply.suspicionDelta,
+                mood: reply.mood,
+                actionLabel: reply.action,
+                relationSummary: reply.relationSummary,
+              });
+              return {
+                ...updated,
+                activeGoal: applyGoalUpdate(updated.activeGoal, reply.goalUpdate, updated.targetLocationId),
+                innerThought: reply.innerThought || updated.innerThought,
+                lastSpeech: reply.reply,
+                speechTimer: 9,
+                lastThoughtAt: Date.now(),
+                chatHistory: [...r.chatHistory.slice(-46), userEntry, botEntry],
+                memories: reply.memoryToAdd
+                  ? pushMemory(updated.memories, createMemoryItem(reply.memoryToAdd, day, time, 'player', 7))
+                  : updated.memories,
+              };
+            }),
+            logs: appendLog(prev.logs, {
+              day,
+              timeMinutes: time,
+              type: 'player_chat',
+              actorName: resident.name,
+              text: `${prev.player.name || 'شما'} «${item.name}» را به ${resident.name} داد: «${reply.reply}»`,
+              innerThought: reply.innerThought,
+            }),
+          };
+        });
+
+        setBagOpen(false);
+        setSelectedResidentId(resident.id);
+        showToast(`${item.name} به ${resident.name} تحویل داده شد!`);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'خطا در تحویل شئ');
+      } finally {
+        setGivingBusy(false);
+      }
+    },
+    [givingBusy, playerMode, executeResidentAction, showToast]
+  );
+
+  const handleDeletePhoto = useCallback(
+    (photoId: string) => {
+      setWorld((prev) => ({
+        ...prev,
+        photos: (prev.photos ?? []).filter((p) => p.id !== photoId),
+      }));
+      setCloudPhotoIds((prev) => {
+        const next = new Set(prev);
+        next.delete(photoId);
+        return next;
+      });
+      if (cloudUser) {
+        void deletePhotoFromCloud(cloudUser, photoId);
+      }
+      showToast('عکس از آلبوم حذف شد.');
+    },
+    [cloudUser, showToast]
   );
 
   const handleGenerateResident = useCallback(
@@ -955,6 +1801,8 @@ export default function App() {
     setWorld(fresh);
     localStorage.removeItem(WORLD_STORAGE_KEY);
     setSelectedResidentId(null);
+    setActiveInterior(null);
+    setCloudPhotoIds(new Set());
     showToast('دنیا از نو ساخته شد.');
   }, [showToast]);
 
@@ -965,7 +1813,22 @@ export default function App() {
   const selectedResident = world.residents.find((r) => r.id === selectedResidentId) ?? null;
   const nearestResident =
     playerMode === 'human'
-      ? findNearestResident(world.residents, world.player.x, world.player.z, 6.2)
+      ? findNearestResident(
+          activeInterior
+            ? world.residents.filter((r) => r.currentLocationId === activeInterior)
+            : world.residents,
+          world.player.x,
+          world.player.z,
+          6.2
+        )
+      : null;
+  const nearbyEnterableLocation =
+    playerMode === 'human' && !activeInterior
+      ? WORLD_LOCATIONS.find(
+          (loc) =>
+            isEnterableLocation(loc.id) &&
+            distance2D(world.player.x, world.player.z, loc.x, loc.z) <= loc.radius + 3.2
+        ) ?? null
       : null;
 
   return (
@@ -998,6 +1861,27 @@ export default function App() {
         </div>
 
         <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Bag & Photo Album Button */}
+          <button
+            type="button"
+            onClick={() => {
+              setBagInitialTab((world.photos?.length ?? 0) > 0 ? 'photos' : 'bag');
+              setBagOpen(true);
+            }}
+            title="کوله‌پشتی و آلبوم عکس"
+            aria-label="کوله‌پشتی و آلبوم عکس"
+            className="cursor-pointer min-h-[36px] sm:min-h-[38px] px-2 sm:px-2.5 rounded-xl bg-[#131a23] hover:bg-[#1d2735] border border-[#3a4a60] text-[#dce4ee] text-xs font-bold flex items-center gap-1 shadow-md"
+          >
+            {(world.photos?.length ?? 0) > 0 ? (
+              <Camera className="h-3.5 w-3.5 text-[#f2c15a]" />
+            ) : (
+              <Backpack className="h-3.5 w-3.5 text-[#9fd4ff]" />
+            )}
+            <span dir="ltr" className="font-mono-num text-[11px]">
+              {(world.player.inventory?.length ?? 0) + (world.photos?.length ?? 0)}
+            </span>
+          </button>
+
           <CloudSyncButton
             user={cloudUser}
             authReady={authReady}
@@ -1070,11 +1954,100 @@ export default function App() {
         </div>
       )}
 
+      {/* Camera Shutter Flash */}
+      {cameraFlash && (
+        <div className="fixed inset-0 z-50 bg-white/90 pointer-events-none transition-opacity duration-200" />
+      )}
+
+      {/* Active Lead / Follow Escort Navigation Banner */}
+      {world.activeGuide && !errorMsg && (() => {
+        const guideRes = world.residents.find((r) => r.id === world.activeGuide?.residentId);
+        if (!guideRes) return null;
+        const destName = getLocationById(world.activeGuide.destinationId).name;
+        return (
+          <div className="fixed top-[60px] sm:top-[72px] left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 rounded-xl bg-[#10241f] border border-[#3cd08f]/65 px-3 py-1.5 text-[11px] font-bold text-[#d8ffed] shadow-lg max-w-[92vw]">
+            <span>
+              {world.activeGuide.mode === 'lead'
+                ? `${guideRes.name} در حال راهنمایی به «${destName}»`
+                : `${guideRes.name} همراه شما می‌آید`}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setWorld((prev) => ({
+                  ...prev,
+                  activeGuide: null,
+                  residents: prev.residents.map((rr) =>
+                    rr.id === guideRes.id ? { ...rr, activityState: 'working' } : rr
+                  ),
+                }))
+              }
+              className="cursor-pointer rounded-md bg-[#1d3e35] hover:bg-[#275246] px-1.5 py-0.5 text-[10px] text-[#fff]"
+            >
+              لغو
+            </button>
+          </div>
+        );
+      })()}
+
+      {/* Polaroid Photo Captured Popup */}
+      {recentPhoto && (
+        <div className="fixed top-20 right-4 z-40 w-56 rounded-2xl bg-[#f7f4ee] text-[#1f2937] p-2 shadow-2xl border border-[#e5dfd3]">
+          <button
+            type="button"
+            onClick={() => setRecentPhoto(null)}
+            aria-label="بستن عکس"
+            className="cursor-pointer absolute top-1 left-1 rounded-full bg-black/60 text-white p-1"
+          >
+            <X className="h-3 w-3" />
+          </button>
+          <img
+            src={recentPhoto.dataUrl}
+            alt={recentPhoto.caption}
+            className="w-full h-32 object-cover rounded-xl bg-[#111827]"
+          />
+          <div className="mt-2 px-1 text-[11px] font-bold leading-snug">{recentPhoto.caption}</div>
+          <div className="px-1 text-[10px] text-[#4b5563]">عکاس: {recentPhoto.photographerName}</div>
+        </div>
+      )}
+
       {/* Subtle Transient Toast */}
       {toast && !errorMsg && (
-        <div className="fixed top-16 sm:top-20 left-1/2 -translate-x-1/2 z-30 rounded-xl bg-[#131a23]/94 border border-[#e0a84b]/60 px-4 py-2 text-xs font-bold text-[#f7dca1] max-w-[90vw] text-center">
+        <div
+          className={`fixed ${
+            activeInterior || world.activeGuide ? 'top-[108px] sm:top-[122px]' : 'top-16 sm:top-20'
+          } left-1/2 -translate-x-1/2 z-30 rounded-xl bg-[#131a23]/94 border border-[#e0a84b]/60 px-4 py-2 text-xs font-bold text-[#f7dca1] max-w-[90vw] text-center shadow-lg`}
+        >
           {toast}
         </div>
+      )}
+
+      {/* Enter / Exit 3D Building Interior Floating Pill */}
+      {!godPanelOpen && !selectedResident && activeInterior && (
+        <button
+          type="button"
+          onClick={() => {
+            setActiveInterior(null);
+            showToast('به فضای بیرونی بام‌شهر بازگشتید.');
+          }}
+          className="cursor-pointer fixed top-[58px] sm:top-[72px] left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 rounded-xl bg-[#2c2115] hover:bg-[#3d2d1b] border border-[#e0a84b]/70 px-3.5 py-2 text-xs font-bold text-[#f9dc98] shadow-lg"
+        >
+          <LogOut className="h-3.5 w-3.5" />
+          <span>خروج از {getLocationById(activeInterior).name}</span>
+        </button>
+      )}
+      {!godPanelOpen && !selectedResident && !activeInterior && nearbyEnterableLocation && (
+        <button
+          type="button"
+          onClick={() => {
+            setActiveInterior(nearbyEnterableLocation.id);
+            showToast(`وارد ${nearbyEnterableLocation.name} شدید.`);
+          }}
+          className="cursor-pointer fixed bottom-24 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 rounded-xl bg-[#162721] hover:bg-[#1f372e] border border-[#49c593]/70 px-4 py-2 text-xs font-bold text-[#c9ffea] shadow-lg"
+        >
+          <DoorOpen className="h-4 w-4 text-[#6ef0bb]" />
+          <span>ورود به {nearbyEnterableLocation.name}</span>
+        </button>
       )}
 
       {/* Bottom Dock (when drawers are closed) */}
@@ -1086,15 +2059,29 @@ export default function App() {
                 type="button"
                 disabled={tickBusy}
                 onClick={() => void triggerAutonomousTick()}
-                className="cursor-pointer min-h-[40px] sm:min-h-[42px] px-3 sm:px-3.5 rounded-xl bg-[#e0a84b] hover:bg-[#ebb65e] text-[#141b24] text-[11px] sm:text-xs font-bold whitespace-nowrap disabled:opacity-50"
+                className="cursor-pointer min-h-[40px] sm:min-h-[42px] px-2.5 sm:px-3.5 rounded-xl bg-[#e0a84b] hover:bg-[#ebb65e] text-[#141b24] text-[11px] sm:text-xs font-bold whitespace-nowrap disabled:opacity-50"
               >
-                <span className="sm:hidden">{tickBusy ? 'تفکر...' : 'لحظه AI'}</span>
+                <span className="sm:hidden">{tickBusy ? 'تفکر...' : 'AI'}</span>
                 <span className="hidden sm:inline">{tickBusy ? 'در حال تفکر...' : 'لحظه زندگی (AI)'}</span>
               </button>
               <button
                 type="button"
-                onClick={() => setGodPanelOpen(true)}
-                className="cursor-pointer min-h-[40px] sm:min-h-[42px] px-3 sm:px-3.5 rounded-xl bg-[#1d2735] hover:bg-[#273549] text-[#f4f0e8] text-[11px] sm:text-xs font-bold whitespace-nowrap border border-[#2f3d52]"
+                onClick={() => {
+                  setGodPanelTab('social');
+                  setGodPanelOpen(true);
+                }}
+                className="cursor-pointer min-h-[40px] sm:min-h-[42px] px-2.5 sm:px-3.5 rounded-xl bg-[#1a2936] hover:bg-[#24394c] text-[#9fd4ff] text-[11px] sm:text-xs font-bold whitespace-nowrap border border-[#32516b] flex items-center gap-1"
+              >
+                <Network className="h-3.5 w-3.5" />
+                <span>روابط</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGodPanelTab('events');
+                  setGodPanelOpen(true);
+                }}
+                className="cursor-pointer min-h-[40px] sm:min-h-[42px] px-2.5 sm:px-3.5 rounded-xl bg-[#1d2735] hover:bg-[#273549] text-[#f4f0e8] text-[11px] sm:text-xs font-bold whitespace-nowrap border border-[#2f3d52]"
               >
                 <span className="sm:hidden">معجزه</span>
                 <span className="hidden sm:inline">معجزه و رویداد</span>
@@ -1102,14 +2089,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  if (world.residents[0]) {
-                    setAutoStartVoice(false);
-                    setSelectedResidentId(world.residents[0].id);
+                  if (activeInterior) {
+                    setActiveInterior(null);
+                  } else {
+                    setActiveInterior('cafe');
+                    showToast('وارد کافه آفتاب شدید.');
                   }
                 }}
-                className="cursor-pointer min-h-[40px] sm:min-h-[42px] px-3 sm:px-3.5 rounded-xl bg-[#1d2735] hover:bg-[#273549] text-[#f4f0e8] text-[11px] sm:text-xs font-bold whitespace-nowrap border border-[#2f3d52]"
+                className="cursor-pointer min-h-[40px] sm:min-h-[42px] px-2.5 sm:px-3 rounded-xl bg-[#1d2735] hover:bg-[#273549] text-[#f5d388] text-[11px] sm:text-xs font-bold whitespace-nowrap border border-[#e0a84b]/40 flex items-center gap-1"
               >
-                ساکنان ({world.residents.length})
+                <DoorOpen className="h-3.5 w-3.5" />
+                <span className="sm:hidden">{activeInterior ? 'بیرون' : 'کافه'}</span>
+                <span className="hidden sm:inline">{activeInterior ? 'خروج به شهر' : 'داخل کافه'}</span>
               </button>
             </div>
           ) : (
@@ -1162,6 +2153,7 @@ export default function App() {
         <GodPanel
           world={world}
           busy={chatBusy}
+          initialTab={godPanelTab}
           onClose={() => setGodPanelOpen(false)}
           onUpdateSettings={handleUpdateSettings}
           onUpdatePlayer={handleUpdatePlayer}
@@ -1172,7 +2164,7 @@ export default function App() {
             engineRef.current?.focusResident(id);
           }}
           onGenerateResident={handleGenerateResident}
-          onTriggerAutoTick={() => triggerAutonomousTick()}
+          onTriggerAutoTick={(aId, bId) => triggerAutonomousTick(aId, bId)}
           onExportWorld={handleExportWorld}
           onResetWorld={handleResetWorld}
         />
@@ -1197,9 +2189,14 @@ export default function App() {
             setAutoStartVoice(false);
           }}
           onFocus={(id) => engineRef.current?.focusResident(id)}
+          onEnterBuilding={(locId) => {
+            setActiveInterior(locId);
+            showToast(`وارد ${getLocationById(locId).name} شدید.`);
+          }}
           onSendMessage={handleSendMessage}
           onLiveSpeech={handleLiveSpeech}
           onCommitLiveTurn={handleCommitLiveTurn}
+          onExecuteLiveAction={(id, act) => executeResidentAction(id, act).summary}
           onLiveCallEnded={handleLiveCallEnded}
           onUpdateResident={handleUpdateResident}
           onInjectMemory={handleInjectMemory}
@@ -1207,6 +2204,23 @@ export default function App() {
           onWipeGodAwareness={handleWipeGodAwareness}
           onForceConverse={(a, b) => void triggerAutonomousTick(a, b)}
           onDeleteResident={handleDeleteResident}
+        />
+      )}
+
+      {/* Player Bag & Real Photo Album Modal */}
+      {bagOpen && (
+        <BagAndAlbumModal
+          inventory={world.player.inventory ?? []}
+          photos={world.photos ?? []}
+          residents={world.residents}
+          nearestResidentId={nearestResident?.id ?? null}
+          cloudPhotoIds={cloudPhotoIds}
+          givingBusy={givingBusy}
+          initialTab={bagInitialTab}
+          onConsumeItem={handleConsumeItem}
+          onGiveItem={handleGiveItem}
+          onDeletePhoto={handleDeletePhoto}
+          onClose={() => setBagOpen(false)}
         />
       )}
     </main>

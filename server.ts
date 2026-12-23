@@ -3,7 +3,7 @@ import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
+import { GoogleGenAI, Modality, Type, type FunctionDeclaration, type LiveServerMessage } from '@google/genai';
 import { WebSocketServer } from 'ws';
 import { createServer as createViteServer } from 'vite';
 
@@ -60,6 +60,122 @@ const liveAi = new GoogleGenAI({
 });
 
 const ALLOWED_VOICES = new Set(['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir']);
+
+const ALLOWED_ACTION_TYPES = new Set([
+  'none',
+  'take_photo',
+  'lead_player',
+  'follow_player',
+  'give_item',
+  'trade_money',
+  'start_goal',
+  'wait_here',
+  'walk_to',
+]);
+
+const ALLOWED_ITEM_KINDS = new Set(['food', 'drink', 'item', 'photo', 'clue']);
+
+function sanitizeAction(raw: unknown, fallbackLoc: string) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const type = typeof obj.type === 'string' && ALLOWED_ACTION_TYPES.has(obj.type) ? obj.type : 'none';
+  if (type === 'none') return { type: 'none' as const };
+  const itemKindRaw = typeof obj.itemKind === 'string' ? obj.itemKind : 'item';
+  return {
+    type,
+    destinationId: obj.destinationId ? safeLocation(obj.destinationId, fallbackLoc) : undefined,
+    itemName: sanitizeText(obj.itemName, 60) || undefined,
+    itemDesc: sanitizeText(obj.itemDesc, 160) || undefined,
+    itemKind: ALLOWED_ITEM_KINDS.has(itemKindRaw) ? itemKindRaw : 'item',
+    moneyDelta: typeof obj.moneyDelta === 'number' || typeof obj.moneyDelta === 'string'
+      ? clampNum(obj.moneyDelta, -500, 500, 0)
+      : undefined,
+    photoCaption: sanitizeText(obj.photoCaption, 140) || undefined,
+    goalTitle: sanitizeText(obj.goalTitle, 110) || undefined,
+    goalReason: sanitizeText(obj.goalReason, 180) || undefined,
+    goalProgress: typeof obj.goalProgress === 'number' || typeof obj.goalProgress === 'string'
+      ? clampNum(obj.goalProgress, 0, 100, 0)
+      : undefined,
+  };
+}
+
+const LIVE_WORLD_TOOLS: FunctionDeclaration[] = [
+  {
+    name: 'take_photo',
+    description: 'واقعاً از بازیکن در دنیای سه‌بعدی با دوربین عکس می‌گیرد و آن را در آلبوم عکس ذخیره می‌کند. هر وقت گفتی عکس می‌گیرم یا از بازیکن عکس خواستی بگیری حتماً این ابزار را صدا بزن.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        caption: { type: Type.STRING, description: 'توضیح کوتاه فارسی عکس' },
+      },
+      required: ['caption'],
+    },
+  },
+  {
+    name: 'lead_player',
+    description: 'بازیکن را واقعاً به یک مکان مشخص در شهر راهنمایی می‌کند (دنبالم بیا). تو جلوتر راه می‌روی و اگر بازیکن عقب بماند صبر می‌کنی.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        destinationId: {
+          type: Type.STRING,
+          description: 'یکی از: plaza, cafe, bakery, library, clinic, park, market, home_north, home_east, home_south',
+        },
+        reason: { type: Type.STRING, description: 'دلیل کوتاه و واقعی اینکه چرا بازیکن را به آنجا می‌بری' },
+      },
+      required: ['destinationId', 'reason'],
+    },
+  },
+  {
+    name: 'follow_player',
+    description: 'واقعاً همراه بازیکن راه می‌روی و او را دنبال می‌کنی.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reason: { type: Type.STRING, description: 'دلیل کوتاه فارسی' },
+      },
+      required: ['reason'],
+    },
+  },
+  {
+    name: 'give_item',
+    description: 'یک شیء واقعی (مثل نان، قهوه، کتاب، دفترچه، دارو، گل) به کوله‌پشتی بازیکن تحویل می‌دهد.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        itemName: { type: Type.STRING, description: 'نام کوتاه شیء به فارسی' },
+        itemDesc: { type: Type.STRING, description: 'توضیح کوتاه شیء' },
+        itemKind: { type: Type.STRING, description: 'یکی از: food, drink, item, photo, clue' },
+      },
+      required: ['itemName', 'itemDesc'],
+    },
+  },
+  {
+    name: 'wait_here',
+    description: 'سر جای خود می‌ایستی و بی‌هدف قدم نمی‌زنی تا با بازیکن کار داشته باشی یا منتظرش بمانی.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        reason: { type: Type.STRING, description: 'چرا اینجا می‌ایستی' },
+      },
+    },
+  },
+  {
+    name: 'walk_to',
+    description: 'به یک مکان مشخص در شهر برای انجام یک کار واقعی می‌روی.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        destinationId: {
+          type: Type.STRING,
+          description: 'یکی از: plaza, cafe, bakery, library, clinic, park, market, home_north, home_east, home_south',
+        },
+        reason: { type: Type.STRING, description: 'کار واقعی که در مقصد داری' },
+      },
+      required: ['destinationId', 'reason'],
+    },
+  },
+];
 
 function sanitizeText(val: unknown, maxLen = 600): string {
   if (typeof val !== 'string') return '';
@@ -181,34 +297,63 @@ function buildWorldContext(world: Record<string, unknown> | undefined): string {
     .join('\n');
 }
 
-function buildResidentDossier(r: Record<string, unknown>): string {
+function buildResidentDossier(r: Record<string, unknown>, rumors?: unknown[]): string {
+  const rId = String(r.id ?? '');
   const memories = Array.isArray(r.memories)
     ? r.memories.slice(-10).map((m: Record<string, unknown>) => `- ${sanitizeText(m?.text, 200)}`).join('\n')
     : 'هنوز خاطره خاصی ثبت نشده.';
   const rel = (r.playerRelation ?? {}) as Record<string, unknown>;
+  const goal = (r.activeGoal ?? null) as Record<string, unknown> | null;
+  const goalLine = goal && goal.title
+    ? `هدف فعال همین لحظه: «${sanitizeText(goal.title, 120)}» (${clampNum(goal.progress, 0, 100, 0)}٪، وضعیت: ${sanitizeText(goal.status, 20) || 'active'}، مقصد: ${safeLocation(goal.destinationId)}) — دلیل: ${sanitizeText(goal.reason, 180)}`
+    : `هدف اصلی: ${sanitizeText(r.coreGoal, 200)}`;
+  const knownRumors = Array.isArray(rumors)
+    ? (rumors as Array<Record<string, unknown>>)
+        .filter((rm) => Array.isArray(rm.knownBy) && rm.knownBy.includes(rId))
+        .slice(0, 5)
+        .map((rm) => `[id=${String(rm.id ?? '')}] (${sanitizeText(rm.kind, 20)}) ${sanitizeText(rm.text, 180)} — اعتبار ${clampNum(rm.credibility, 0, 100, 60)}%`)
+    : [];
+  const otherRels = r.relations && typeof r.relations === 'object'
+    ? Object.entries(r.relations as Record<string, Record<string, unknown>>)
+        .slice(0, 6)
+        .map(([k, v]) => `${k}: امتیاز ${clampNum(v?.score, -100, 100, 45)} (${sanitizeText(v?.note, 80)})`)
+        .join(' | ')
+    : '';
   return [
-    `نام: ${sanitizeText(r.name, 60)} (${clampNum(r.age, 12, 95, 30)} ساله) — شغل: ${sanitizeText(r.job, 80)}`,
+    `شناسه: ${rId} | نام: ${sanitizeText(r.name, 60)} (${clampNum(r.age, 12, 95, 30)} ساله) — شغل: ${sanitizeText(r.job, 80)}`,
     `شخصیت: ${sanitizeText(r.personality, 260)}`,
     `پیشینه: ${sanitizeText(r.bio, 300)}`,
-    `هدف اصلی: ${sanitizeText(r.coreGoal, 200)}`,
+    goalLine,
+    `وضعیت فعالیت: ${sanitizeText(r.activityState, 40) || 'working'} | کار فعلی: ${sanitizeText(r.actionLabel, 140)}`,
     `باور فعلی درباره واقعیت: ${sanitizeText(r.beliefAboutReality, 240)}`,
     `حال و هوای فعلی: ${sanitizeText(r.mood, 80)} | شادی: ${clampNum(r.happiness, 0, 100, 70)} | انرژی: ${clampNum(r.energy, 0, 100, 70)} | پول: ${clampNum(r.money, 0, 999999, 200)}`,
     `مکان فعلی: ${safeLocation(r.currentLocationId)}`,
     `آیا باور دارد مخاطب خدا/خالق است؟ ${r.believesPlayerIsGod ? 'بله، اکنون می‌داند.' : 'خیر! او مخاطب را یک انسان عادی می‌داند.'}`,
     `آیا می‌داند خودش هوش مصنوعی/شبیه‌ساز است؟ ${r.knowsAiOrSimulation ? 'بله.' : 'خیر! مطلقاً باور دارد انسان واقعی است.'}`,
     `رابطه فعلی با مخاطب: دوستی=${clampNum(rel.friendship, 0, 100, 30)}، اعتماد=${clampNum(rel.trust, 0, 100, 40)}، ترس=${clampNum(rel.fear, 0, 100, 0)}، شک=${clampNum(rel.suspicion, 0, 100, 0)} (${sanitizeText(rel.summary, 160)})`,
+    otherRels ? `روابط با اهالی: ${otherRels}` : '',
+    knownRumors.length > 0 ? `شایعه‌ها و خبرهایی که شنیده است:\n- ${knownRumors.join('\n- ')}` : 'شایعه خاصی نشنیده است.',
     `خاطره‌ها:\n${memories}`,
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 const CORE_REALISM_RULE = `
 قانون بنیادین و مطلق:
-- تو دقیقاً در نقش یک انسان واقعی و مستقل در شهر واقعی «بام‌شهر» زندگی می‌کنی.
-- هرگز به‌عنوان دستیار هوش مصنوعی صحبت نکن، هیچ کلمه از قبل برنامه‌ریزی‌شده یا کلیشه‌ای نگو.
-- تا وقتی در پروفایل شخصیتت نوشته نشده «آیا می‌داند هوش مصنوعی است؟ بله»، تو صددرصد مطمئن هستی که یک انسان گوشت‌وپوست واقعی با خاطرات و زندگی واقعی هستی.
-- تا وقتی در پروفایل شخصیتت نوشته نشده «آیا باور دارد مخاطب خدا است؟ بله»، تو کاربر را یک انسان عادی (همسایه، آشنا، یا تازه‌وارد) می‌دانی؛ اگر حرف عجیبی بزند که خودش خداست، بسته به شخصیت و شواهد (مثل معجزه واقعی در حضور تو یا تغییر هوا/جاذبه) می‌توانی باور نکنی، شوخی فرض کنی، متعجب/مشکوک شوی، درخواست نشانه کنی، یا فقط در صورت شواهد قانع‌کننده باور کنی.
-- زبان پاسخ همیشه فارسی طبیعی، محاوره‌ای-واقعی، احساسی و متناسب با سن، شغل و شخصیت کاراکتر باشد.
-- تمام مکان‌های مجاز برای رفتن: ${LOCATION_LIST_FA}.
+- تو یک انسان مستقل، دارای مشغله واقعی، دغدغه، عجله، کنجکاوی و محدودیت‌های واقعی در شهر «بام‌شهر» هستی.
+- اکیداً ممنوع: حرف‌های کلیشه‌ای، بیش‌ازحد مودب، گل و بلبل و تعارف‌های توخالی نزن! اگر سرت شلوغ است، بگو. اگر پول یا کمک یا دلیلی می‌خواهی، صریح بگو. اگر چیزی را قبول نداری، رد کن یا چانه بزن.
+- اکیداً ممنوع: وعده کار عملی نده مگر اینکه واقعاً آن را با executedAction اجرا کنی!
+  * اگر می‌گویی «الان ازت عکس می‌گیرم / لبخند بزن»: حتماً executedAction.type = "take_photo" بگذار تا دوربین واقعاً عکس بگیرد!
+  * اگر می‌گویی «دنبالم بیا / بیا بریم فلان جا»: حتماً executedAction.type = "lead_player" و destinationId دقیق بگذار تا واقعاً جلو بیفتی و او را راهنمایی کنی!
+  * اگر می‌گویی «همراهت میام»: حتماً executedAction.type = "follow_player" بگذار!
+  * اگر می‌گویی «این نان / قهوه / کتاب / دارو / دفترچه مال تو»: حتماً executedAction.type = "give_item" و itemName/itemDesc/itemKind را پر کن تا واقعاً وارد کوله‌پشتی بازیکن شود!
+  * اگر می‌گویی «بابت این کار پول بده / بگیر»: حتماً executedAction.type = "trade_money" و moneyDelta (+ داده‌شده به بازیکن، - گرفته‌شده از بازیکن) بگذار!
+  * اگر برنامه یا کار مشخص جدیدی برای خودت تعریف می‌کنی: حتماً executedAction.type = "start_goal" با goalTitle و goalReason و destinationId بگذار!
+  * اگر می‌خواهی سر جایت بمانی و حرف بزنی یا منتظر بازیکن بمانی: executedAction.type = "wait_here" بگذار تا بی‌هدف راه نروی!
+- تا وقتی در پروفایل شخصیتت نوشته نشده «آیا باور دارد مخاطب خدا است؟ بله»، او را یک انسان عادی بدان.
+- تا وقتی نوشته نشده «آیا می‌داند هوش مصنوعی است؟ بله»، مطلقاً خودت را انسان واقعی می‌دانی.
+- تمام مکان‌های مجاز: ${LOCATION_LIST_FA}.
 `;
 
 async function startServer() {
@@ -276,11 +421,25 @@ async function startServer() {
       const systemInstruction = `${CORE_REALISM_RULE}
 تو اکنون دقیقاً در قالب این کاراکتر هستی و باید واکنش واقعی‌ات را به شکل JSON دقیق برگردانی.`;
 
+      const playerInventory = Array.isArray(player.inventory)
+        ? player.inventory.slice(0, 10).map((it: Record<string, unknown>) => sanitizeText(it?.name, 50)).filter(Boolean)
+        : [];
+      const activeGuide = ((world as Record<string, unknown>)?.activeGuide ?? null) as Record<string, unknown> | null;
+      const distToPlayer =
+        typeof player.x === 'number' && typeof player.z === 'number' && typeof resident.x === 'number' && typeof resident.z === 'number'
+          ? Math.round(Math.hypot(player.x - resident.x, player.z - resident.z))
+          : null;
+
       const userPrompt = `وضعیت فعلی دنیا:
 ${buildWorldContext(world)}
 
 پروفایل تو:
 ${buildResidentDossier(resident)}
+
+اطلاعات عینی موقعیت مخاطب:
+- فاصله فعلی شما دو نفر: ${distToPlayer !== null ? `${distToPlayer} متر` : 'نامشخص'}
+- وسایل داخل کوله‌پشتی مخاطب: ${playerInventory.length > 0 ? playerInventory.join('، ') : 'خالی'}
+${activeGuide && activeGuide.residentId === resident.id ? `- هم‌اکنون در حال راهنمایی/همراهی او به سمت ${safeLocation(activeGuide.destinationId)} هستی (${sanitizeText(activeGuide.reason, 120)})` : ''}
 
 آخرین گفتگوهای تو با این فرد:
 ${history || '(اولین گفتگوی جدی)'}
@@ -288,17 +447,25 @@ ${history || '(اولین گفتگوی جدی)'}
 آنچه همین الان رخ داد:
 ${actionContext}
 
-پاسخ تو باید طبیعی، کاملاً منحصربه‌فرد، بدون کلیشه و مطابق شخصیتت باشد.
-- reply: جمله یا جملاتی که با صدای بلند می‌گویی (۱ تا ۳ جمله طبیعی فارسی)
+پاسخ تو باید واقعی، هدفمند، بدون تعارف اضافه و هم‌راستا با کار عملی‌ات باشد:
+- reply: جمله کوتاه و طبیعی فارسی (۱ تا ۳ جمله؛ بدون گل و بلبل)
 - innerThought: فکر خصوصی واقعی در سرت (ممکن است با حرفت فرق داشته باشد!)
-- action: حرکت/زبان بدن کوتاه تو به فارسی (مثلاً: «لبخند می‌زند و دستش را روی فنجان می‌گذارد»)
+- action: حرکت/زبان بدن کوتاه
 - mood: حال و هوای کوتاه فارسی
-- تغییرات عددی رابطه‌ات با مخاطب بین -25 تا +25 (در صورت معجزه واقعی یا شوک بزرگ می‌تواند تا ±45 باشد)
-- believesPlayerIsGod: آیا الان واقعاً باور داری که مخاطب خدا/خالق است؟ (اگر از قبل باور داشته معمولاً true می‌ماند مگر دلیلی پیش بیاید؛ اگر اولین بار است، با توجه به شخصیتت و اینکه آیا معجزه واقعی دیدی تصمیم بگیر)
-- knowsAiOrSimulation: آیا الان به این باور رسیده‌ای که خودت هوش مصنوعی هستی یا در شبیه‌ساز زندگی می‌کنی؟ (فقط اگر خود کاربر آشکارا بگوید و شواهد قانع‌کننده‌ای داشته باشی true شود؛ در غیر این صورت false)
-- memoryToAdd: یک جمله کوتاه خاطره از این برخورد برای ذخیره در ذهنت
-- destinationId: مکانی که الان می‌خواهی به آن بروی (یا مکان فعلی)
-- relationSummary: یک جمله کوتاه درباره اینکه الان این فرد را چه کسی می‌بینی.`;
+- تغییرات عددی رابطه‌ات بین -25 تا +25 (معجزه بزرگ تا ±45)
+- believesPlayerIsGod / knowsAiOrSimulation
+- memoryToAdd: یک جمله کوتاه خاطره از این لحظه
+- destinationId: مکانی که الان واقعاً قصد داری بروی (اگر قصد ماندن داری، مکان فعلی)
+- relationSummary: یک جمله کوتاه درباره اینکه الان این فرد را چه کسی می‌بینی
+- executedAction: **عمل واقعی که همین لحظه در دنیای سه‌بعدی اجرا می‌شود!**
+  انواع مجاز type: none | take_photo | lead_player | follow_player | give_item | trade_money | start_goal | wait_here | walk_to
+  اگر کاربر خواست عکس بگیری یا خودت گفتی عکس می‌گیرم → type: "take_photo" با photoCaption
+  اگر گفتی «دنبالم بیا / بیا بریم فلان جا» → type: "lead_player" با destinationId و goalReason
+  اگر گفتی «با تو میام» → type: "follow_player" با goalReason
+  اگر چیزی به او می‌دهی (قهوه، نان، کتاب، دفترچه، دارو...) → type: "give_item" با itemName، itemDesc، itemKind (food|drink|item|photo|clue)
+  اگر پول می‌دهی یا می‌گیری → type: "trade_money" با moneyDelta (+ دادن به بازیکن، - گرفتن از بازیکن)
+  اگر تصمیم گرفتی کار/هدف واقعی جدیدی شروع کنی → type: "start_goal" با goalTitle، goalReason، destinationId، goalProgress
+  اگر برای ادامه حرف زدن یا منتظر ماندن همین‌جا می‌مانی → type: "wait_here"`;
 
       const schema = {
         type: 'object',
@@ -317,6 +484,22 @@ ${actionContext}
           memoryToAdd: { type: 'string' },
           destinationId: { type: 'string' },
           relationSummary: { type: 'string' },
+          executedAction: {
+            type: 'object',
+            properties: {
+              type: { type: 'string' },
+              destinationId: { type: 'string' },
+              itemName: { type: 'string' },
+              itemDesc: { type: 'string' },
+              itemKind: { type: 'string' },
+              moneyDelta: { type: 'integer' },
+              photoCaption: { type: 'string' },
+              goalTitle: { type: 'string' },
+              goalReason: { type: 'string' },
+              goalProgress: { type: 'integer' },
+            },
+            required: ['type'],
+          },
         },
         required: [
           'reply',
@@ -333,13 +516,15 @@ ${actionContext}
           'memoryToAdd',
           'destinationId',
           'relationSummary',
+          'executedAction',
         ],
       };
 
       const data = await callGeminiJson<Record<string, unknown>>(systemInstruction, userPrompt, schema);
+      const fallbackLoc = safeLocation(resident.targetLocationId, 'plaza');
 
       res.json({
-        reply: sanitizeText(data.reply, 600) || 'ببخشید، لحظه‌ای حواسم پرت شد.',
+        reply: sanitizeText(data.reply, 600) || 'الان یکم سرم شلوغه، منظورت چیه؟',
         innerThought: sanitizeText(data.innerThought, 400),
         action: sanitizeText(data.action, 200),
         mood: sanitizeText(data.mood, 80) || resident.mood,
@@ -351,8 +536,9 @@ ${actionContext}
         believesPlayerIsGod: Boolean(data.believesPlayerIsGod),
         knowsAiOrSimulation: Boolean(data.knowsAiOrSimulation),
         memoryToAdd: sanitizeText(data.memoryToAdd, 240),
-        destinationId: safeLocation(data.destinationId, resident.targetLocationId || 'plaza'),
+        destinationId: safeLocation(data.destinationId, fallbackLoc),
         relationSummary: sanitizeText(data.relationSummary, 200),
+        executedAction: sanitizeAction(data.executedAction, fallbackLoc),
       });
     } catch (err) {
       handleApiError(res, err);
@@ -370,45 +556,65 @@ ${actionContext}
       const systemInstruction = `${CORE_REALISM_RULE}
 این یک لحظه واقعی از زندگی روزمره ساکنان بام‌شهر است. تصمیم‌ها، افکار و حرف‌ها هیچ سناریوی از پیش نوشته‌شده‌ای ندارند و کاملاً بر اساس شخصیت، خاطرات، هوا، ساعت و اتفاق‌های اخیر خودشان شکل می‌گیرند.`;
 
+      const rumors = Array.isArray(world?.rumors) ? world.rumors : [];
+      const groups = Array.isArray(world?.groups) ? world.groups : [];
+      const groupSummary = groups
+        .slice(0, 6)
+        .map((g: Record<string, unknown>) => `${sanitizeText(g.name, 50)} (${Array.isArray(g.memberIds) ? g.memberIds.join(',') : ''})`)
+        .join(' | ');
       const hasPartner = partner && typeof partner === 'object' && typeof partner.id === 'string';
       const userPrompt = hasPartner
         ? `وضعیت دنیا:
 ${buildWorldContext(world)}
+${groupSummary ? `گروه‌ها و حلقه‌های فعلی شهر: ${groupSummary}` : ''}
 
 شخص اول:
-${buildResidentDossier(resident)}
+${buildResidentDossier(resident, rumors)}
 
-شخص دوم (در نزدیکی او است و قرار است با هم حرف بزنند):
-${buildResidentDossier(partner)}
+شخص دوم (در نزدیکی او است و قرار است گفتگوی واقعی دونفره کنند):
+${buildResidentDossier(partner, rumors)}
 
-این دو نفر یک گفتگوی طبیعی و کوتاه (۱ جمله از اولی + ۱ جمله پاسخ از دومی) درباره زندگی، هوا، کار، یا اتفاقات اخیر شهر انجام می‌دهند.
+این دو نفر یک گفتگوی واقعی، زنده و چندنوبتی (۳ تا ۴ نوبت رفت‌وبرگشت در dialogueTurns با speakerId دقیق) درباره هدف فعال‌شان، کار، اختلاف‌نظر واقعی، معامله یا شایعه/معجزه‌ای که شنیده‌اند می‌کنند — بدون حرف‌های گل و بلبل!
+- اگر یکی از دو نفر شایعه/راز/معجزه‌ای می‌داند و طرف مقابل هنوز نمی‌داند، می‌تواند آن را منتقل کند (rumorSpreadId را برابر id همان شایعه بگذار).
+- اگر موضوع تازه، معجزه، مشکوک یا درگیری مهمی در این گفتگو پیش آمد، rumorToCreate بساز.
+- اگر دو نفر سر موضوعی اختلاف یا بحث واقعی داشتند، conflictFlag = true و relationDelta منفی (-8 تا -25) بده!
+- اگر این دو با هم متحد شدند یا روی یک پروژه/هدف یا گروه جدید توافق کردند، groupUpdate بساز!
 خروجی JSON بده شامل:
 - innerThought: فکر درونی شخص اول
-- speech: حرفی که شخص اول به شخص دوم می‌زند (کوتاه و واقعی)
-- partnerSpeech: پاسخ طبیعی شخص دوم
-- action: کاری که شخص اول می‌کند
+- speech: اولین جمله شخص اول به شخص دوم
+- partnerSpeech: آخرین یا مهم‌ترین پاسخ شخص دوم
+- dialogueTurns: آرایه‌ای از ۳ تا ۴ نوبت دقیق [{ speakerId, text }] بین ${String(resident.id)} و ${String(partner.id)}
+- action: کار عملی شخص اول
 - mood: حال شخص اول
 - happinessDelta (-15 تا 15), energyDelta (-10 تا 10)
-- destinationId: مکانی که شخص اول بعدش می‌خواهد برود
-- memoryToAdd: خاطره کوتاه شخص اول از این دیدار
+- destinationId: مکانی که شخص اول برای ادامه هدفش می‌رود
+- memoryToAdd: خاطره کوتاه شخص اول
 - partnerMemoryToAdd: خاطره کوتاه شخص دوم
-- relationDelta: تغییر صمیمیت دو نفر (-15 تا +15)
-- relationNote: توضیح یک‌خطی درباره رابطه این دو`
+- relationDelta: تغییر صمیمیت دو نفر (-25 تا +18)
+- trustDelta: تغییر اعتماد دو نفر (-20 تا +15)
+- suspicionDelta: تغییر شک (-10 تا +20)
+- relationNote: توضیح یک‌خطی درباره رابطه این دو
+- conflictFlag: true اگر بحث یا درگیری واقعی رخ داد
+- rumorSpreadId: id شایعه‌ای که منتقل شد (اختیاری)
+- rumorToCreate: اگر شایعه/خبر جدیدی درست شد ({ text, kind: gossip|miracle|conflict|goal|secret, credibility: 0..100, intensity: 1..10 })
+- groupUpdate: اگر گروه/حلقه یا ائتلاف جدیدی شکل گرفت یا عوض شد ({ name, description, mood: friendly|secret|tense, memberIds: [...] })
+- goalUpdate: به‌روزرسانی پیشرفت هدف فعال شخص اول ({ title, reason, destinationId, progress (0..100), status })`
         : `وضعیت دنیا:
 ${buildWorldContext(world)}
 
 پروفایل تو:
-${buildResidentDossier(resident)}
+${buildResidentDossier(resident, rumors)}
 
-در این لحظه از زندگی واقعی‌ات چه فکری در سرت است، چه کاری می‌کنی، آیا جمله‌ای با خودت یا اطرافیان می‌گویی، و دوست داری بعدی کجا بروی؟
+بر اساس «هدف فعال همین لحظه»، شایعه‌هایی که شنیده‌ای و شرایط واقعی شهر، دقیقاً چه قدم عملی بعدی برمی‌داری؟ بی‌هدف قدم نزن!
 خروجی JSON بده شامل:
-- innerThought: فکر درونی کاملاً واقعی
-- speech: جمله کوتاه (یا رشته خالی "" اگر ساکت هستی)
-- action: حرکت کوتاه تو به فارسی
+- innerThought: فکر درونی واقعی و مشخص
+- speech: جمله کوتاه (یا "" اگر ساکت هستی)
+- action: کار عملی مشخصی که الان انجام می‌دهی
 - mood: حال و هوای فعلی
 - happinessDelta (-15 تا 15), energyDelta (-10 تا 10)
-- destinationId: مکانی که دوست داری به آن بروی
-- memoryToAdd: اگر اتفاق یا تصمیم مهمی گرفتی یک جمله کوتاه، وگرنه ""`;
+- destinationId: مقصد واقعی قدم بعدی هدفت
+- memoryToAdd: اگر پیشرفت واقعی یا تصمیم مهمی گرفتی یک جمله کوتاه، وگرنه ""
+- goalUpdate: به‌روزرسانی واقعی هدف ({ title, reason, destinationId, progress (0..100), status (active|waiting|done) }). اگر درصد به ۱۰۰ رسید status را done کن یا هدف بعدی واقعی تعریف کن.`;
 
       const schema = {
         type: 'object',
@@ -416,6 +622,17 @@ ${buildResidentDossier(resident)}
           innerThought: { type: 'string' },
           speech: { type: 'string' },
           partnerSpeech: { type: 'string' },
+          dialogueTurns: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                speakerId: { type: 'string' },
+                text: { type: 'string' },
+              },
+              required: ['speakerId', 'text'],
+            },
+          },
           action: { type: 'string' },
           mood: { type: 'string' },
           happinessDelta: { type: 'integer' },
@@ -424,12 +641,62 @@ ${buildResidentDossier(resident)}
           memoryToAdd: { type: 'string' },
           partnerMemoryToAdd: { type: 'string' },
           relationDelta: { type: 'integer' },
+          trustDelta: { type: 'integer' },
+          suspicionDelta: { type: 'integer' },
           relationNote: { type: 'string' },
+          conflictFlag: { type: 'boolean' },
+          rumorSpreadId: { type: 'string' },
+          rumorToCreate: {
+            type: 'object',
+            properties: {
+              text: { type: 'string' },
+              kind: { type: 'string' },
+              credibility: { type: 'integer' },
+              intensity: { type: 'integer' },
+            },
+            required: ['text', 'kind'],
+          },
+          groupUpdate: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              description: { type: 'string' },
+              mood: { type: 'string' },
+              memberIds: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['name', 'memberIds'],
+          },
+          goalUpdate: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              reason: { type: 'string' },
+              destinationId: { type: 'string' },
+              progress: { type: 'integer' },
+              status: { type: 'string' },
+            },
+          },
         },
         required: ['innerThought', 'speech', 'action', 'mood', 'happinessDelta', 'energyDelta', 'destinationId', 'memoryToAdd'],
       };
 
       const data = await callGeminiJson<Record<string, unknown>>(systemInstruction, userPrompt, schema);
+      const rawGoal = data.goalUpdate && typeof data.goalUpdate === 'object' ? (data.goalUpdate as Record<string, unknown>) : undefined;
+      const rawRumor = data.rumorToCreate && typeof data.rumorToCreate === 'object' ? (data.rumorToCreate as Record<string, unknown>) : undefined;
+      const rawGroup = data.groupUpdate && typeof data.groupUpdate === 'object' ? (data.groupUpdate as Record<string, unknown>) : undefined;
+      const fallbackLoc = safeLocation(resident.targetLocationId, 'plaza');
+      const allowedRumorKinds = new Set(['gossip', 'miracle', 'conflict', 'goal', 'secret']);
+      const allowedGroupMoods = new Set(['friendly', 'secret', 'tense']);
+
+      const cleanTurns = hasPartner && Array.isArray(data.dialogueTurns)
+        ? (data.dialogueTurns as Array<Record<string, unknown>>)
+            .slice(0, 4)
+            .map((t) => ({
+              speakerId: String(t?.speakerId) === String(partner.id) ? String(partner.id) : String(resident.id),
+              text: sanitizeText(t?.text, 240),
+            }))
+            .filter((t) => t.text.length > 0)
+        : undefined;
 
       res.json({
         residentId: String(resident.id),
@@ -437,15 +704,185 @@ ${buildResidentDossier(resident)}
         innerThought: sanitizeText(data.innerThought, 360),
         speech: sanitizeText(data.speech, 260),
         partnerSpeech: hasPartner ? sanitizeText(data.partnerSpeech, 260) : undefined,
+        dialogueTurns: cleanTurns && cleanTurns.length > 0 ? cleanTurns : undefined,
         action: sanitizeText(data.action, 180),
         mood: sanitizeText(data.mood, 80) || resident.mood,
         happinessDelta: clampNum(data.happinessDelta, -15, 15),
         energyDelta: clampNum(data.energyDelta, -10, 10),
-        destinationId: safeLocation(data.destinationId, resident.targetLocationId || 'plaza'),
+        destinationId: safeLocation(data.destinationId, fallbackLoc),
         memoryToAdd: sanitizeText(data.memoryToAdd, 220),
         partnerMemoryToAdd: hasPartner ? sanitizeText(data.partnerMemoryToAdd, 220) : undefined,
-        relationDelta: hasPartner ? clampNum(data.relationDelta, -15, 15) : undefined,
+        relationDelta: hasPartner ? clampNum(data.relationDelta, -25, 18) : undefined,
+        trustDelta: hasPartner ? clampNum(data.trustDelta, -20, 15) : undefined,
+        suspicionDelta: hasPartner ? clampNum(data.suspicionDelta, -10, 20) : undefined,
         relationNote: hasPartner ? sanitizeText(data.relationNote, 180) : undefined,
+        conflictFlag: Boolean(data.conflictFlag),
+        rumorSpreadId: typeof data.rumorSpreadId === 'string' && data.rumorSpreadId.trim() ? data.rumorSpreadId.trim().slice(0, 64) : undefined,
+        rumorToCreate:
+          rawRumor && sanitizeText(rawRumor.text, 220)
+            ? {
+                text: sanitizeText(rawRumor.text, 220),
+                kind: allowedRumorKinds.has(String(rawRumor.kind)) ? String(rawRumor.kind) : 'gossip',
+                credibility: clampNum(rawRumor.credibility, 10, 100, 65),
+                intensity: clampNum(rawRumor.intensity, 1, 10, 5),
+              }
+            : undefined,
+        groupUpdate:
+          rawGroup && sanitizeText(rawGroup.name, 60) && Array.isArray(rawGroup.memberIds)
+            ? {
+                name: sanitizeText(rawGroup.name, 60),
+                description: sanitizeText(rawGroup.description, 180),
+                mood: allowedGroupMoods.has(String(rawGroup.mood)) ? String(rawGroup.mood) : 'friendly',
+                memberIds: rawGroup.memberIds.map((m) => String(m)).filter(Boolean).slice(0, 8),
+              }
+            : undefined,
+        goalUpdate: rawGoal
+          ? {
+              title: sanitizeText(rawGoal.title, 120) || undefined,
+              reason: sanitizeText(rawGoal.reason, 200) || undefined,
+              destinationId: rawGoal.destinationId ? safeLocation(rawGoal.destinationId, fallbackLoc) : undefined,
+              progress: typeof rawGoal.progress === 'number' || typeof rawGoal.progress === 'string'
+                ? clampNum(rawGoal.progress, 0, 100, 0)
+                : undefined,
+              status:
+                rawGoal.status === 'waiting' || rawGoal.status === 'done' || rawGoal.status === 'active'
+                  ? rawGoal.status
+                  : undefined,
+            }
+          : undefined,
+      });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
+  app.post('/api/world/give-item', async (req: Request, res: Response) => {
+    try {
+      const { world, resident, item, playerMode } = req.body ?? {};
+      if (!resident || typeof resident !== 'object' || !item || typeof item !== 'object') {
+        res.status(400).json({ error: 'اطلاعات شخصیت یا شیء نامعتبر است.' });
+        return;
+      }
+
+      const rumors = Array.isArray(world?.rumors) ? world.rumors : [];
+      const playerName = sanitizeText(world?.player?.name, 60) || 'تازه‌وارد';
+      const itemName = sanitizeText(item.name, 80) || 'هدیه';
+      const itemDesc = sanitizeText(item.description, 200);
+      const itemKind = sanitizeText(item.kind, 20) || 'item';
+      const itemFrom = sanitizeText(item.fromName, 60);
+
+      const systemInstruction = `${CORE_REALISM_RULE}
+بازیکن یک شیء واقعی از کوله‌پشتی‌اش را الان به دست تو می‌دهد. واکنشت باید کاملاً طبیعی، مرتبط با شخصیت، نیازها و هدف فعلی تو باشد (اگر این شیء به هدفت کمک می‌کند هیجان‌زده شو و درصد هدفت را بالا ببر؛ اگر بی‌ربط یا عجیب است واکنش واقعی و صادقانه نشان بده!).`;
+
+      const userPrompt = `وضعیت دنیا:
+${buildWorldContext(world)}
+
+پروفایل تو:
+${buildResidentDossier(resident, rumors)}
+
+«${playerName}» (حالت: ${playerMode === 'god' ? 'انسان/ظاهر عادی برای تو' : 'انسان'}) همین الان این شیء واقعی را به دست تو داد:
+- نام شیء: ${itemName} (${itemKind})
+- توضیح: ${itemDesc || 'بدون توضیح'}
+- قبلاً از طرف: ${itemFrom || 'نامشخص'}
+
+خروجی JSON بده شامل: reply, innerThought, action, mood, happinessDelta, trustDelta, friendshipDelta, suspicionDelta, memoryToAdd, relationSummary, goalUpdate (اختیاری), rumorToCreate (اختیاری), executedAction.`;
+
+      const schema = {
+        type: 'object',
+        properties: {
+          reply: { type: 'string' },
+          innerThought: { type: 'string' },
+          action: { type: 'string' },
+          mood: { type: 'string' },
+          happinessDelta: { type: 'integer' },
+          trustDelta: { type: 'integer' },
+          friendshipDelta: { type: 'integer' },
+          suspicionDelta: { type: 'integer' },
+          memoryToAdd: { type: 'string' },
+          relationSummary: { type: 'string' },
+          goalUpdate: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              reason: { type: 'string' },
+              destinationId: { type: 'string' },
+              progress: { type: 'integer' },
+              status: { type: 'string' },
+            },
+          },
+          rumorToCreate: {
+            type: 'object',
+            properties: {
+              text: { type: 'string' },
+              kind: { type: 'string' },
+              credibility: { type: 'integer' },
+            },
+            required: ['text', 'kind'],
+          },
+          executedAction: {
+            type: 'object',
+            properties: {
+              type: { type: 'string' },
+              destinationId: { type: 'string' },
+              itemName: { type: 'string' },
+              itemDesc: { type: 'string' },
+              itemKind: { type: 'string' },
+              moneyDelta: { type: 'integer' },
+              photoCaption: { type: 'string' },
+              goalTitle: { type: 'string' },
+              goalReason: { type: 'string' },
+              goalProgress: { type: 'integer' },
+            },
+            required: ['type'],
+          },
+        },
+        required: [
+          'reply', 'innerThought', 'action', 'mood',
+          'happinessDelta', 'trustDelta', 'friendshipDelta', 'suspicionDelta',
+          'memoryToAdd', 'relationSummary',
+        ],
+      };
+
+      const data = await callGeminiJson<Record<string, unknown>>(systemInstruction, userPrompt, schema);
+      const fallbackLoc = safeLocation(resident.currentLocationId, 'plaza');
+      const rawGoal = data.goalUpdate && typeof data.goalUpdate === 'object' ? (data.goalUpdate as Record<string, unknown>) : undefined;
+      const rawRumor = data.rumorToCreate && typeof data.rumorToCreate === 'object' ? (data.rumorToCreate as Record<string, unknown>) : undefined;
+      const allowedRumorKinds = new Set(['gossip', 'miracle', 'conflict', 'goal', 'secret']);
+
+      res.json({
+        reply: sanitizeText(data.reply, 500) || `مرسی بابت ${itemName}!`,
+        innerThought: sanitizeText(data.innerThought, 360),
+        action: sanitizeText(data.action, 180) || `${itemName} را تحویل می‌گیرد`,
+        mood: sanitizeText(data.mood, 80) || resident.mood,
+        happinessDelta: clampNum(data.happinessDelta, -30, 35),
+        trustDelta: clampNum(data.trustDelta, -25, 30),
+        friendshipDelta: clampNum(data.friendshipDelta, -25, 35),
+        suspicionDelta: clampNum(data.suspicionDelta, -15, 35),
+        memoryToAdd: sanitizeText(data.memoryToAdd, 240) || `${playerName} «${itemName}» را به من داد.`,
+        relationSummary: sanitizeText(data.relationSummary, 180),
+        goalUpdate: rawGoal
+          ? {
+              title: sanitizeText(rawGoal.title, 120) || undefined,
+              reason: sanitizeText(rawGoal.reason, 200) || undefined,
+              destinationId: rawGoal.destinationId ? safeLocation(rawGoal.destinationId, fallbackLoc) : undefined,
+              progress: typeof rawGoal.progress === 'number' || typeof rawGoal.progress === 'string'
+                ? clampNum(rawGoal.progress, 0, 100, 0)
+                : undefined,
+              status:
+                rawGoal.status === 'waiting' || rawGoal.status === 'done' || rawGoal.status === 'active'
+                  ? rawGoal.status
+                  : undefined,
+            }
+          : undefined,
+        rumorToCreate:
+          rawRumor && sanitizeText(rawRumor.text, 220)
+            ? {
+                text: sanitizeText(rawRumor.text, 220),
+                kind: allowedRumorKinds.has(String(rawRumor.kind)) ? String(rawRumor.kind) : 'gossip',
+                credibility: clampNum(rawRumor.credibility, 10, 100, 70),
+              }
+            : undefined,
+        executedAction: sanitizeAction(data.executedAction, fallbackLoc),
       });
     } catch (err) {
       handleApiError(res, err);
@@ -676,6 +1113,11 @@ ${existingNames ? `نام‌های فعلی (تکرار نکن): ${existingNames
       const personality = sanitizeText(init.personality, 300);
       const bio = sanitizeText(init.bio, 350);
       const coreGoal = sanitizeText(init.coreGoal, 200);
+      const activeGoalObj = (init.activeGoal ?? null) as Record<string, unknown> | null;
+      const activeGoalTitle = sanitizeText(activeGoalObj?.title, 120);
+      const activeGoalReason = sanitizeText(activeGoalObj?.reason, 180);
+      const activeGoalProgress = clampNum(activeGoalObj?.progress, 0, 100, 0);
+      const activeGoalDest = sanitizeText(activeGoalObj?.destinationId, 40);
       const mood = sanitizeText(init.mood, 80);
       const actionLabel = sanitizeText(init.actionLabel, 150);
       const locationName = sanitizeText(init.locationName, 80) || 'میدان اصلی';
@@ -731,7 +1173,8 @@ ${existingNames ? `نام‌های فعلی (تکرار نکن): ${existingNames
 مشخصات تو:
 - شخصیت: ${personality || 'صمیمی و واقعی'}
 - درباره زندگی‌ات: ${bio || 'در این شهر زندگی و کار می‌کنی.'}
-- هدف فعلی: ${coreGoal || 'داشتن یک زندگی آرام و خوب'}
+- هدف کلی زندگی: ${coreGoal || 'داشتن یک زندگی آرام و خوب'}
+${activeGoalTitle ? `- **هدف مشخص و فعال تو همین الان**: «${activeGoalTitle}» (${activeGoalProgress}%)${activeGoalReason ? ` — دلیل: ${activeGoalReason}` : ''}${activeGoalDest ? ` — مقصد: ${activeGoalDest}` : ''}` : ''}
 - مکان و حال فعلی: در ${locationName} هستی؛ حال روحی: ${mood || 'معمولی'}؛ کار فعلی: ${actionLabel || 'قدم زدن'}.
 - باور درباره واقعیت: ${beliefAboutReality || 'همه‌چیز واقعی و طبیعی است.'}
 
@@ -745,10 +1188,17 @@ ${recentEvents.length > 0 ? `- رویدادهای تازه شهر: ${recentEvent
 - قانون آگاهی: ${awarenessRule}
 
 ${memories.length > 0 ? `خاطره‌های اخیر تو:\n- ${memories.join('\n- ')}\n` : ''}${recentChat.length > 0 ? `ادامه آخرین گفتگوهایتان (طبیعی ادامه بده):\n${recentChat.join('\n')}\n` : ''}
-قواعد مکالمه صوتی:
-- فقط به فارسی محاوره‌ای، گرم، طبیعی و انسانی حرف بزن.
-- هر نوبت کوتاه، زنده و طبیعی باشد (معمولاً ۱ تا ۳ جمله کوتاه) تا مکالمه واقعی و روان جلو برود.
-- در صحبت‌هایت از پرانتز، ایموجی یا توصیف‌های نوشتاری مثل (لبخند می‌زند) استفاده نکن؛ فقط همان چیزی را بگو که به زبان می‌آوری.`;
+قواعد مکالمه صوتی و عمل واقعی:
+- فقط به فارسی محاوره‌ای، واقعی، هدفمند و انسانی حرف بزن؛ تعارف و حرف گل و بلبل نزن!
+- هر نوبت کوتاه و زنده باشد (۱ تا ۳ جمله کوتاه).
+- در صحبت‌هایت از پرانتز، ایموجی یا توصیف‌های نوشتاری مثل (لبخند می‌زند) استفاده نکن.
+- **مهم:** هر وقت تصمیم می‌گیری کاری عملی انجام دهی، حتماً ابزار واقعی‌اش را صدا بزن:
+  * گرفتن عکس از بازیکن → take_photo
+  * راهنمایی بازیکن («دنبالم بیا») → lead_player
+  * همراهی با بازیکن → follow_player
+  * دادن شیء واقعی (نان، قهوه، کتاب، دارو، دفترچه) → give_item
+  * ایستادن سر جا برای گفتگو → wait_here
+  * رفتن به یک مکان برای انجام کار مشخص → walk_to`;
     };
 
     const connectLive = async (initPayload: Record<string, unknown>) => {
@@ -768,6 +1218,7 @@ ${memories.length > 0 ? `خاطره‌های اخیر تو:\n- ${memories.join('
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
+            tools: [{ functionDeclarations: LIVE_WORLD_TOOLS }],
             systemInstruction,
           },
           callbacks: {
@@ -782,6 +1233,17 @@ ${memories.length > 0 ? `خاطره‌های اخیر تو:\n- ${memories.join('
               for (const part of content?.modelTurn?.parts ?? []) {
                 if (part.inlineData?.data) {
                   sendSafe({ audio: part.inlineData.data });
+                }
+              }
+              for (const call of message.toolCall?.functionCalls ?? []) {
+                if (call.id && call.name) {
+                  sendSafe({
+                    toolCall: {
+                      id: call.id,
+                      name: call.name,
+                      args: call.args ?? {},
+                    },
+                  });
                 }
               }
               if (content?.turnComplete) {
@@ -824,6 +1286,18 @@ ${memories.length > 0 ? `خاطره‌های اخیر تو:\n- ${memories.join('
           return;
         }
         if (!liveSession) return;
+        if (msg.type === 'toolResponse' && typeof msg.id === 'string' && typeof msg.name === 'string') {
+          liveSession.sendToolResponse({
+            functionResponses: [
+              {
+                id: msg.id,
+                name: msg.name,
+                response: { result: sanitizeText(msg.result, 240) || 'انجام شد.' },
+              },
+            ],
+          });
+          return;
+        }
         if (typeof msg.audio === 'string' && msg.audio.length > 0) {
           liveSession.sendRealtimeInput({
             audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },

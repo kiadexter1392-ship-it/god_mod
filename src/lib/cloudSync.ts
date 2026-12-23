@@ -1,15 +1,21 @@
 import type { User } from 'firebase/auth';
 import {
   Timestamp,
+  collection,
+  deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   type Unsubscribe,
 } from 'firebase/firestore';
-import type { WorldState } from '../world/types';
+import type { CapturedPhoto, WorldState } from '../world/types';
 import { OperationType, db, handleFirestoreError } from './firebase';
 
 const WORLD_DOC_ID = 'main';
@@ -58,6 +64,9 @@ export function computeWorldSyncHash(world: WorldState): string {
     s.freezeAllResidents ? 1 : 0,
     world.player.name,
     world.player.job,
+    world.player.inventory?.length ?? 0,
+    world.rumors?.length ?? 0,
+    world.groups?.length ?? 0,
     world.logs.length,
     world.recentEvents.length,
     residentSig,
@@ -73,7 +82,9 @@ function buildWorldPayload(ownerId: string, world: WorldState) {
       innerThought: clampString(r.innerThought, 450),
       lastSpeech: clampString(r.lastSpeech, 500),
       memories: r.memories.slice(-18).map((m) => ({ ...m, text: clampString(m.text, 260) })),
-      chatHistory: r.chatHistory.slice(-24).map((c) => stripUndefined({ ...c, text: clampString(c.text, 600) })),
+      chatHistory: r.chatHistory.slice(-24).map(({ photoDataUrl: _photo, ...c }) =>
+        stripUndefined({ ...c, text: clampString(c.text, 600) })
+      ),
     })
   );
   const safeLogs = world.logs.slice(0, 60).map((l) =>
@@ -119,7 +130,37 @@ function buildWorldPayload(ownerId: string, world: WorldState) {
     targetZ: null,
     visibleInWorld: Boolean(world.player.visibleInWorld),
     auraHidden: Boolean(world.player.auraHidden),
+    inventory: Array.isArray(world.player.inventory)
+      ? world.player.inventory.slice(0, 16).map((it) =>
+          stripUndefined({
+            ...it,
+            name: clampString(it.name, 60),
+            description: clampString(it.description, 160),
+          })
+        )
+      : [],
   });
+
+  const safeRumors = Array.isArray(world.rumors)
+    ? world.rumors.slice(0, 16).map((rm) =>
+        stripUndefined({
+          ...rm,
+          text: clampString(rm.text, 240),
+          originName: clampString(rm.originName, 60),
+          knownBy: Array.isArray(rm.knownBy) ? rm.knownBy.slice(0, 20) : [],
+        })
+      )
+    : [];
+  const safeGroups = Array.isArray(world.groups)
+    ? world.groups.slice(0, 10).map((gr) =>
+        stripUndefined({
+          ...gr,
+          name: clampString(gr.name, 60),
+          description: clampString(gr.description, 200),
+          memberIds: Array.isArray(gr.memberIds) ? gr.memberIds.slice(0, 15) : [],
+        })
+      )
+    : [];
 
   return {
     ownerId,
@@ -133,6 +174,8 @@ function buildWorldPayload(ownerId: string, world: WorldState) {
     recentEvents: safeRecentEvents,
     residents: safeResidents,
     logs: safeLogs,
+    rumors: safeRumors,
+    groups: safeGroups,
   };
 }
 
@@ -159,6 +202,8 @@ function docToWorldState(data: Record<string, unknown>): { world: WorldState; up
     })),
     logs: Array.isArray(data.logs) ? (data.logs as WorldState['logs']) : [],
     recentEvents: Array.isArray(data.recentEvents) ? (data.recentEvents as string[]) : [],
+    rumors: Array.isArray(data.rumors) ? (data.rumors as WorldState['rumors']) : [],
+    groups: Array.isArray(data.groups) ? (data.groups as WorldState['groups']) : [],
   };
   return { world, updatedAtMs };
 }
@@ -251,4 +296,70 @@ export function subscribeToCloudWorld(
       handleFirestoreError(error, OperationType.GET, path);
     }
   );
+}
+
+function sanitizePhotoId(id: string): string {
+  const clean = id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+  return clean || `photo-${Date.now()}`;
+}
+
+export async function uploadPhotoToCloud(user: User, photo: CapturedPhoto): Promise<void> {
+  const safeId = sanitizePhotoId(photo.id);
+  const path = `users/${user.uid}/worlds/${WORLD_DOC_ID}/photos/${safeId}`;
+  const ref = doc(db, 'users', user.uid, 'worlds', WORLD_DOC_ID, 'photos', safeId);
+  if (!photo.dataUrl || photo.dataUrl.length > 179000) return;
+  try {
+    await setDoc(ref, {
+      ownerId: user.uid,
+      caption: clampString(photo.caption, 200, 'عکس بام‌شهر'),
+      photographerId: clampString(photo.photographerId, 80, 'resident'),
+      photographerName: clampString(photo.photographerName, 80, 'ساکن شهر'),
+      locationName: clampString(photo.locationName, 80, 'بام‌شهر'),
+      dataUrl: photo.dataUrl,
+      day: Math.max(1, Math.min(100000, Math.floor(photo.day || 1))),
+      timeMinutes: ((photo.timeMinutes % 1440) + 1440) % 1440,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadPhotosFromCloud(user: User): Promise<CapturedPhoto[]> {
+  const path = `users/${user.uid}/worlds/${WORLD_DOC_ID}/photos`;
+  try {
+    const q = query(
+      collection(db, 'users', user.uid, 'worlds', WORLD_DOC_ID, 'photos'),
+      where('ownerId', '==', user.uid),
+      limit(24)
+    );
+    const snap = await getDocs(q);
+    const items = snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        id: d.id,
+        dataUrl: String(data.dataUrl ?? ''),
+        caption: String(data.caption ?? 'عکس بام‌شهر'),
+        photographerId: String(data.photographerId ?? 'resident'),
+        photographerName: String(data.photographerName ?? 'ساکن شهر'),
+        locationName: String(data.locationName ?? 'بام‌شهر'),
+        day: Number(data.day ?? 1),
+        timeMinutes: Number(data.timeMinutes ?? 570),
+      };
+    });
+    return items.sort((a, b) => (b.day * 1440 + b.timeMinutes) - (a.day * 1440 + a.timeMinutes));
+  } catch {
+    return [];
+  }
+}
+
+export async function deletePhotoFromCloud(user: User, photoId: string): Promise<void> {
+  const safeId = sanitizePhotoId(photoId);
+  const path = `users/${user.uid}/worlds/${WORLD_DOC_ID}/photos/${safeId}`;
+  const ref = doc(db, 'users', user.uid, 'worlds', WORLD_DOC_ID, 'photos', safeId);
+  try {
+    await deleteDoc(ref);
+  } catch {
+    // Non-fatal delete if already removed
+  }
 }
