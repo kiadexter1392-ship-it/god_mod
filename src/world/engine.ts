@@ -9,6 +9,12 @@ import {
   type TownAnimatedRefs,
 } from './models';
 import { buildInterior, type InteriorLayout } from './interiors';
+import {
+  createRigMotionState,
+  stepMotionTowardsTarget,
+  type LocomotionPose,
+  type RigMotionState,
+} from './locomotion';
 import { clamp, distance2D, isNightTime } from './simulation';
 import { createMeadowTexture } from './textures';
 import type { LocationId, PlayerMode, Resident, ResidentProjection, WorldState } from './types';
@@ -71,7 +77,9 @@ export class LivingWorldEngine {
   private talkArcLine: THREE.Line;
 
   private playerRig: HumanoidRig;
+  private playerMotion: RigMotionState;
   private residentRigs = new Map<string, HumanoidRig>();
+  private residentMotions = new Map<string, RigMotionState>();
   private residentHitboxes: THREE.Mesh[] = [];
   private groundPlaneMesh: THREE.Mesh;
 
@@ -231,6 +239,12 @@ export class LivingWorldEngine {
     this.scene.add(this.rainPoints);
 
     this.playerRig = createHumanoidRig(initialWorld.player, true, !this.isSoftwareGl, 'player');
+    this.playerMotion = createRigMotionState(
+      initialWorld.player.x,
+      initialWorld.player.z,
+      initialWorld.player.heading,
+      this.playerRig.baseBobPhase
+    );
     this.playerRig.root.position.set(initialWorld.player.x, 0, initialWorld.player.z);
     this.scene.add(this.playerRig.root);
 
@@ -312,6 +326,26 @@ export class LivingWorldEngine {
       }
       layout.group.visible = true;
       this.interiorPlayerPos = { x: layout.entryPos.x, z: layout.entryPos.z, heading: Math.PI };
+      this.playerMotion = createRigMotionState(layout.entryPos.x, layout.entryPos.z, Math.PI, this.playerRig.baseBobPhase);
+      let slotIdx = 0;
+      for (const r of this.worldRef.residents) {
+        if (r.currentLocationId !== locationId) continue;
+        const slot = layout.residentSlots[slotIdx % layout.residentSlots.length];
+        slotIdx += 1;
+        const m = this.residentMotions.get(r.id);
+        const rig = this.residentRigs.get(r.id);
+        if (m) {
+          m.x = slot.x;
+          m.z = slot.z;
+          m.heading = slot.heading;
+          m.smoothSpeed = 0;
+          m.walkWeight = 0;
+        }
+        if (rig) {
+          rig.root.position.set(slot.x, 0, slot.z);
+          rig.root.rotation.y = slot.heading;
+        }
+      }
       this.townGroup.visible = false;
       this.groundPlaneMesh.visible = false;
       this.sunOrb.visible = false;
@@ -323,6 +357,27 @@ export class LivingWorldEngine {
       this.controls.target.set(0, 1.0, -0.6);
       this.controls.update();
     } else {
+      this.playerMotion = createRigMotionState(
+        this.worldRef.player.x,
+        this.worldRef.player.z,
+        this.worldRef.player.heading,
+        this.playerRig.baseBobPhase
+      );
+      for (const r of this.worldRef.residents) {
+        const m = this.residentMotions.get(r.id);
+        const rig = this.residentRigs.get(r.id);
+        if (m) {
+          m.x = r.x;
+          m.z = r.z;
+          m.heading = r.heading;
+          m.smoothSpeed = 0;
+          m.walkWeight = 0;
+        }
+        if (rig) {
+          rig.root.position.set(r.x, 0, r.z);
+          rig.root.rotation.y = r.heading;
+        }
+      }
       this.townGroup.visible = true;
       this.groundPlaneMesh.visible = true;
       this.scene.fog = new THREE.FogExp2('#c8e2f6', 0.0048);
@@ -449,6 +504,7 @@ export class LivingWorldEngine {
         rig.root.position.set(r.x, 0, r.z);
         rig.root.rotation.y = r.heading;
         this.residentRigs.set(r.id, rig);
+        this.residentMotions.set(r.id, createRigMotionState(r.x, r.z, r.heading, rig.baseBobPhase));
         this.scene.add(rig.root);
       }
       const rig = this.residentRigs.get(r.id)!;
@@ -461,6 +517,7 @@ export class LivingWorldEngine {
       if (!seen.has(id)) {
         this.scene.remove(rig.root);
         this.residentRigs.delete(id);
+        this.residentMotions.delete(id);
         this.residentHitboxes = this.residentHitboxes.filter((h) => h.userData.residentId !== id);
       }
     }
@@ -722,46 +779,29 @@ export class LivingWorldEngine {
     }
   }
 
-  private animateRig(
-    rig: HumanoidRig,
-    isMoving: boolean,
-    isTalking: boolean,
-    phase: number,
-    gravity: string,
-    dt: number
-  ) {
-    const swing = isMoving ? Math.sin(phase) * 0.72 : 0;
-    rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, swing, 14, dt);
-    rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, -swing, 14, dt);
-    rig.leftArm.rotation.x = THREE.MathUtils.damp(
-      rig.leftArm.rotation.x,
-      isTalking ? -0.6 + Math.sin(phase * 1.6) * 0.35 : -swing * 0.88,
-      14,
-      dt
-    );
-    rig.rightArm.rotation.x = THREE.MathUtils.damp(
-      rig.rightArm.rotation.x,
-      isTalking ? -0.45 - Math.sin(phase * 1.6) * 0.3 : swing * 0.88,
-      14,
-      dt
-    );
-
-    let targetY = isMoving ? Math.abs(Math.sin(phase)) * 0.08 : Math.sin(phase * 0.35 + rig.baseBobPhase) * 0.025;
-    let tilt = 0;
-    if (gravity === 'zero') {
-      targetY = 1.7 + Math.sin(phase * 0.45 + rig.baseBobPhase) * 0.55;
-      tilt = Math.sin(phase * 0.35 + rig.baseBobPhase) * 0.14;
-    } else if (gravity === 'low') {
-      targetY = 0.28 + Math.abs(Math.sin(phase * 0.7)) * 0.5;
-    }
-    rig.body.position.y = THREE.MathUtils.damp(rig.body.position.y, targetY, 7, dt);
-    rig.body.rotation.z = THREE.MathUtils.damp(rig.body.rotation.z, tilt, 4, dt);
+  private applyPoseToRig(rig: HumanoidRig, pose: LocomotionPose, dt: number) {
+    rig.leftLeg.rotation.x = THREE.MathUtils.damp(rig.leftLeg.rotation.x, pose.leftLegX, 18, dt);
+    rig.rightLeg.rotation.x = THREE.MathUtils.damp(rig.rightLeg.rotation.x, pose.rightLegX, 18, dt);
+    rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, pose.leftArmX, 16, dt);
+    rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, pose.rightArmX, 16, dt);
+    rig.body.position.y = THREE.MathUtils.damp(rig.body.position.y, pose.bodyY, 14, dt);
+    rig.body.rotation.x = THREE.MathUtils.damp(rig.body.rotation.x, pose.bodyLeanX, 12, dt);
+    rig.body.rotation.z = THREE.MathUtils.damp(rig.body.rotation.z, pose.bodySwayZ, 12, dt);
     if (rig.aura) {
       rig.aura.rotation.z += dt * 1.6;
     }
   }
 
   private updatePlayerMovement(dt: number) {
+    if (!this.playerMotion) {
+      this.playerMotion = createRigMotionState(
+        this.worldRef.player.x,
+        this.worldRef.player.z,
+        this.worldRef.player.heading,
+        this.playerRig.baseBobPhase
+      );
+    }
+
     if (this.activeInteriorId) {
       const layout = this.interiorCache.get(this.activeInteriorId);
       if (layout) {
@@ -772,18 +812,30 @@ export class LivingWorldEngine {
         if (this.moveInput.left) vx -= 1;
         if (this.moveInput.right) vx += 1;
         const mag = Math.hypot(vx, vz);
-        let moving = false;
+        let movedDist = 0;
+        let targetHeading = this.interiorPlayerPos.heading;
         if (mag > 0.08 && this.playerMode === 'human') {
           vx = (vx / mag) * Math.min(1, mag);
           vz = (vz / mag) * Math.min(1, mag);
-          this.interiorPlayerPos.x = clamp(this.interiorPlayerPos.x + vx * 5.2 * dt, -layout.halfW, layout.halfW);
-          this.interiorPlayerPos.z = clamp(this.interiorPlayerPos.z + vz * 5.2 * dt, -layout.halfD, layout.halfD);
-          this.interiorPlayerPos.heading = Math.atan2(vx, vz);
-          moving = true;
+          const nextX = clamp(this.interiorPlayerPos.x + vx * 4.8 * dt, -layout.halfW, layout.halfW);
+          const nextZ = clamp(this.interiorPlayerPos.z + vz * 4.8 * dt, -layout.halfD, layout.halfD);
+          movedDist = Math.hypot(nextX - this.interiorPlayerPos.x, nextZ - this.interiorPlayerPos.z);
+          this.interiorPlayerPos.x = nextX;
+          this.interiorPlayerPos.z = nextZ;
+          targetHeading = Math.atan2(vx, vz);
+          this.interiorPlayerPos.heading = targetHeading;
         }
-        this.playerRig.root.position.set(this.interiorPlayerPos.x, 0, this.interiorPlayerPos.z);
-        this.playerRig.root.rotation.y = this.interiorPlayerPos.heading;
-        this.animateRig(this.playerRig, moving, false, this.elapsed * 10, 'normal', dt);
+        const pose = stepMotionTowardsTarget(
+          this.playerMotion,
+          this.interiorPlayerPos.x,
+          this.interiorPlayerPos.z,
+          targetHeading,
+          dt,
+          { maxSpeed: 4.8, directPosition: true, explicitDist: movedDist, gravity: 'normal' }
+        );
+        this.playerRig.root.position.set(this.playerMotion.x, 0, this.playerMotion.z);
+        this.playerRig.root.rotation.y = this.playerMotion.heading;
+        this.applyPoseToRig(this.playerRig, pose, dt);
         if (this.playerMode === 'human') {
           this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, this.interiorPlayerPos.x * 0.4, 6, dt);
           this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, 8.8, 6, dt);
@@ -795,9 +847,17 @@ export class LivingWorldEngine {
     }
 
     if (this.playerMode !== 'human') {
-      this.animateRig(this.playerRig, false, false, this.elapsed * 2, this.worldRef.settings.gravity, dt);
-      this.playerRig.root.position.x = THREE.MathUtils.damp(this.playerRig.root.position.x, this.worldRef.player.x, 9, dt);
-      this.playerRig.root.position.z = THREE.MathUtils.damp(this.playerRig.root.position.z, this.worldRef.player.z, 9, dt);
+      const pose = stepMotionTowardsTarget(
+        this.playerMotion,
+        this.worldRef.player.x,
+        this.worldRef.player.z,
+        this.worldRef.player.heading,
+        dt,
+        { maxSpeed: 6.5, gravity: this.worldRef.settings.gravity }
+      );
+      this.playerRig.root.position.set(this.playerMotion.x, 0, this.playerMotion.z);
+      this.playerRig.root.rotation.y = this.playerMotion.heading;
+      this.applyPoseToRig(this.playerRig, pose, dt);
       return;
     }
 
@@ -810,15 +870,19 @@ export class LivingWorldEngine {
 
     const mag = Math.hypot(vx, vz);
     let moving = false;
-    const baseSpeed = this.worldRef.settings.gravity === 'zero' ? 6.0 : 8.8;
+    let movedDist = 0;
+    const baseSpeed = this.worldRef.settings.gravity === 'zero' ? 5.6 : 7.8;
     let { x, z, heading, targetX, targetZ } = this.worldRef.player;
 
     if (mag > 0.08) {
       const clampedMag = Math.min(1, mag);
       vx = (vx / mag) * clampedMag;
       vz = (vz / mag) * clampedMag;
-      x = clamp(x + vx * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
-      z = clamp(z + vz * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
+      const nextX = clamp(x + vx * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
+      const nextZ = clamp(z + vz * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
+      movedDist = Math.hypot(nextX - x, nextZ - z);
+      x = nextX;
+      z = nextZ;
       heading = Math.atan2(vx, vz);
       targetX = null;
       targetZ = null;
@@ -828,8 +892,10 @@ export class LivingWorldEngine {
       const dz = targetZ - z;
       const dist = Math.hypot(dx, dz);
       if (dist > 0.35) {
-        x = clamp(x + (dx / dist) * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
-        z = clamp(z + (dz / dist) * baseSpeed * dt, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
+        const step = Math.min(dist, baseSpeed * dt);
+        x = clamp(x + (dx / dist) * step, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
+        z = clamp(z + (dz / dist) * step, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
+        movedDist = step;
         heading = Math.atan2(dx, dz);
         moving = true;
       } else {
@@ -847,9 +913,15 @@ export class LivingWorldEngine {
       this.callbacks.onPlayerMoveTick(x, z, heading);
     }
 
-    this.playerRig.root.position.set(x, 0, z);
-    this.playerRig.root.rotation.y = heading;
-    this.animateRig(this.playerRig, moving, false, this.elapsed * 11, this.worldRef.settings.gravity, dt);
+    const pose = stepMotionTowardsTarget(this.playerMotion, x, z, heading, dt, {
+      maxSpeed: baseSpeed,
+      directPosition: true,
+      explicitDist: movedDist,
+      gravity: this.worldRef.settings.gravity,
+    });
+    this.playerRig.root.position.set(this.playerMotion.x, 0, this.playerMotion.z);
+    this.playerRig.root.rotation.y = this.playerMotion.heading;
+    this.applyPoseToRig(this.playerRig, pose, dt);
 
     // Snappy smooth human chase camera
     this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, x, 7, dt);
@@ -916,32 +988,43 @@ export class LivingWorldEngine {
     for (const r of this.worldRef.residents) {
       const rig = this.residentRigs.get(r.id);
       if (!rig) continue;
+      let motion = this.residentMotions.get(r.id);
+      if (!motion) {
+        motion = createRigMotionState(r.x, r.z, r.heading, rig.baseBobPhase);
+        this.residentMotions.set(r.id, motion);
+      }
       if (interiorLayout) {
         const insideHere = r.currentLocationId === this.activeInteriorId;
         rig.root.visible = insideHere;
         if (!insideHere) continue;
         const slot = interiorLayout.residentSlots[indoorSlotIdx % interiorLayout.residentSlots.length];
         indoorSlotIdx += 1;
-        rig.root.position.x = THREE.MathUtils.damp(rig.root.position.x, slot.x, 8, dt);
-        rig.root.position.z = THREE.MathUtils.damp(rig.root.position.z, slot.z, 8, dt);
-        rig.root.rotation.y = slot.heading;
-        this.animateRig(rig, false, r.speechTimer > 0, this.elapsed * 8 + rig.baseBobPhase, 'normal', dt);
+        const pose = stepMotionTowardsTarget(motion, slot.x, slot.z, slot.heading, dt, {
+          maxSpeed: 3.4,
+          isTalking: r.speechTimer > 0,
+          gravity: 'normal',
+          frozen,
+        });
+        rig.root.position.set(motion.x, 0, motion.z);
+        rig.root.rotation.y = motion.heading;
+        this.applyPoseToRig(rig, pose, dt);
       } else {
         rig.root.visible = true;
-        const dx = r.x - rig.root.position.x;
-        const dz = r.z - rig.root.position.z;
-        const dist = Math.hypot(dx, dz);
-        rig.root.position.x = THREE.MathUtils.damp(rig.root.position.x, r.x, 9, dt);
-        rig.root.position.z = THREE.MathUtils.damp(rig.root.position.z, r.z, 9, dt);
-        rig.root.rotation.y = r.heading;
-        this.animateRig(
-          rig,
-          !frozen && dist > 0.04,
-          r.speechTimer > 0,
-          this.elapsed * 9 + rig.baseBobPhase,
-          this.worldRef.settings.gravity,
-          dt
-        );
+        const gravityFactor =
+          this.worldRef.settings.gravity === 'zero'
+            ? 0.65
+            : this.worldRef.settings.gravity === 'low'
+              ? 0.85
+              : 1.0;
+        const pose = stepMotionTowardsTarget(motion, r.x, r.z, r.heading, dt, {
+          maxSpeed: r.speed * gravityFactor,
+          isTalking: r.speechTimer > 0,
+          gravity: this.worldRef.settings.gravity,
+          frozen,
+        });
+        rig.root.position.set(motion.x, 0, motion.z);
+        rig.root.rotation.y = motion.heading;
+        this.applyPoseToRig(rig, pose, dt);
       }
     }
 

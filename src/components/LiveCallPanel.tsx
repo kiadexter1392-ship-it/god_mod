@@ -43,19 +43,48 @@ function guessDefaultVoice(resident: Resident): string {
   return maleVoices[hash % maleVoices.length];
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
 function float32ToPcm16Base64(float32: Float32Array): string {
   const int16 = new Int16Array(float32.length);
   for (let i = 0; i < float32.length; i += 1) {
     const s = Math.max(-1, Math.min(1, float32[i]));
     int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
   }
-  const bytes = new Uint8Array(int16.buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
+  return uint8ToBase64(new Uint8Array(int16.buffer));
 }
+
+const PCM_WORKLET_CODE = `
+class PcmCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.buf = new Int16Array(640); // 40ms @ 16kHz
+    this.pos = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) {
+      const s = Math.max(-1, Math.min(1, ch[i]));
+      this.buf[this.pos++] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      if (this.pos >= this.buf.length) {
+        const out = this.buf.slice(0);
+        this.port.postMessage(out.buffer, [out.buffer]);
+        this.pos = 0;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-capture-processor', PcmCaptureProcessor);
+`;
 
 function base64Pcm24ToAudioBuffer(ctx: AudioContext, base64: string): AudioBuffer {
   const binary = atob(base64);
@@ -95,12 +124,15 @@ export function LiveCallPanel({
   const streamRef = useRef<MediaStream | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const processorRef = useRef<AudioNode | null>(null);
+  const workletUrlRef = useRef<string | null>(null);
   const nextStartTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const mutedRef = useRef<boolean>(false);
   const userDraftRef = useRef<string>('');
   const modelDraftRef = useRef<string>('');
+  const lastLiveSpeechPushRef = useRef<number>(0);
+  const lastDraftUiPushRef = useRef<number>(0);
   const exchangeCountRef = useRef<number>(0);
   const callActiveRef = useRef<boolean>(false);
   const autoStartedRef = useRef<boolean>(false);
@@ -145,6 +177,10 @@ export function LiveCallPanel({
       // Ignore
     }
     processorRef.current = null;
+    if (workletUrlRef.current) {
+      URL.revokeObjectURL(workletUrlRef.current);
+      workletUrlRef.current = null;
+    }
 
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) track.stop();
@@ -221,22 +257,91 @@ export function LiveCallPanel({
     const loc = getLocationById(res.currentLocationId);
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!callActiveRef.current) {
-        for (const t of stream.getTracks()) t.stop();
-        return;
-      }
-      streamRef.current = stream;
-
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
-      const outputCtx = new AudioContext({ sampleRate: 24000 });
+      // Create AudioContexts immediately inside click gesture for lowest startup latency
+      const inputCtx = new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
+      const outputCtx = new AudioContext({ sampleRate: 24000, latencyHint: 'interactive' });
       inputCtxRef.current = inputCtx;
       outputCtxRef.current = outputCtx;
       nextStartTimeRef.current = outputCtx.currentTime;
+      void inputCtx.resume();
+      void outputCtx.resume();
+
+      // Open WebSocket & request microphone IN PARALLEL (cuts connect time ~2x)
+      const micPromise = navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          sampleRate: 16000,
+          channelCount: 1,
+        },
+      });
 
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(`${proto}://${location.host}/api/live`);
       wsRef.current = ws;
+
+      let micReadyStream: MediaStream | null = null;
+      let serverReady = false;
+      let captureStarted = false;
+
+      const startMicCapture = async () => {
+        if (captureStarted || !serverReady || !micReadyStream || !callActiveRef.current) return;
+        captureStarted = true;
+        setStatus('live');
+        const source = inputCtx.createMediaStreamSource(micReadyStream);
+
+        if (inputCtx.audioWorklet) {
+          try {
+            const url = URL.createObjectURL(new Blob([PCM_WORKLET_CODE], { type: 'application/javascript' }));
+            workletUrlRef.current = url;
+            await inputCtx.audioWorklet.addModule(url);
+            if (!callActiveRef.current || ws.readyState !== WebSocket.OPEN) return;
+            const node = new AudioWorkletNode(inputCtx, 'pcm-capture-processor');
+            node.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
+              if (ws.readyState !== WebSocket.OPEN || mutedRef.current) return;
+              ws.send(JSON.stringify({ audio: uint8ToBase64(new Uint8Array(ev.data)) }));
+            };
+            processorRef.current = node;
+            source.connect(node);
+            return;
+          } catch {
+            // Fall through to low-buffer ScriptProcessor fallback
+          }
+        }
+
+        const processor = inputCtx.createScriptProcessor(1024, 1, 1);
+        processorRef.current = processor;
+        processor.onaudioprocess = (e) => {
+          if (ws.readyState !== WebSocket.OPEN || mutedRef.current) return;
+          const base64 = float32ToPcm16Base64(e.inputBuffer.getChannelData(0));
+          ws.send(JSON.stringify({ audio: base64 }));
+        };
+        source.connect(processor);
+        processor.connect(inputCtx.destination);
+      };
+
+      micPromise
+        .then((stream) => {
+          if (!callActiveRef.current) {
+            for (const t of stream.getTracks()) t.stop();
+            return;
+          }
+          streamRef.current = stream;
+          micReadyStream = stream;
+          void startMicCapture();
+        })
+        .catch((err) => {
+          if (!callActiveRef.current) return;
+          setErrorMsg(
+            err instanceof Error && /denied|permission/i.test(err.message)
+              ? 'دسترسی میکروفون رد شد. لطفاً اجازه میکروفون را در مرورگر فعال کنید.'
+              : 'دسترسی به میکروفون انجام نشد.'
+          );
+          callActiveRef.current = false;
+          stopResources();
+          setStatus('error');
+        });
 
       ws.onopen = () => {
         ws.send(
@@ -271,8 +376,8 @@ export function LiveCallPanel({
             fear: res.playerRelation.fear,
             playerName: wc.player.name || 'غریبه',
             playerMode,
-            memories: res.memories.slice(-8).map((m) => m.text),
-            recentChat: res.chatHistory.slice(-8).map((m) => ({
+            memories: res.memories.slice(-4).map((m) => m.text),
+            recentChat: res.chatHistory.slice(-4).map((m) => ({
               speaker: m.speakerName,
               text: m.text,
             })),
@@ -283,7 +388,7 @@ export function LiveCallPanel({
               season: SEASON_LABELS[wc.settings.season],
               weather: WEATHER_LABELS[wc.settings.weather],
               gravity: wc.settings.gravity,
-              recentEvents: wc.recentEvents.slice(-3),
+              recentEvents: wc.recentEvents.slice(-2),
             },
           })
         );
@@ -338,25 +443,20 @@ export function LiveCallPanel({
           }
 
           if (msg.ready) {
-            setStatus('live');
-            const source = inputCtx.createMediaStreamSource(stream);
-            const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-            processorRef.current = processor;
-            processor.onaudioprocess = (e) => {
-              if (ws.readyState !== WebSocket.OPEN || mutedRef.current) return;
-              const base64 = float32ToPcm16Base64(e.inputBuffer.getChannelData(0));
-              ws.send(JSON.stringify({ audio: base64 }));
-            };
-            source.connect(processor);
-            processor.connect(inputCtx.destination);
+            serverReady = true;
+            void startMicCapture();
           }
 
+          const nowMs = performance.now();
           if (msg.inputTranscript) {
             const chunk = msg.inputTranscript.trim();
             if (chunk) {
               if (modelDraftRef.current.trim()) flushModelDraft();
               userDraftRef.current = `${userDraftRef.current} ${chunk}`.trim();
-              setLiveUserDraft(userDraftRef.current);
+              if (nowMs - lastDraftUiPushRef.current > 80) {
+                lastDraftUiPushRef.current = nowMs;
+                setLiveUserDraft(userDraftRef.current);
+              }
             }
           }
 
@@ -365,12 +465,21 @@ export function LiveCallPanel({
             if (chunk) {
               if (userDraftRef.current.trim()) flushUserDraft();
               modelDraftRef.current = `${modelDraftRef.current} ${chunk}`.trim();
-              setLiveModelDraft(modelDraftRef.current);
-              onLiveSpeechRef.current(residentRef.current.id, modelDraftRef.current);
+              if (nowMs - lastDraftUiPushRef.current > 80) {
+                lastDraftUiPushRef.current = nowMs;
+                setLiveModelDraft(modelDraftRef.current);
+              }
+              if (nowMs - lastLiveSpeechPushRef.current > 240) {
+                lastLiveSpeechPushRef.current = nowMs;
+                onLiveSpeechRef.current(residentRef.current.id, modelDraftRef.current);
+              }
             }
           }
 
           if (msg.turnComplete) {
+            if (modelDraftRef.current.trim()) {
+              onLiveSpeechRef.current(residentRef.current.id, modelDraftRef.current.trim());
+            }
             flushUserDraft();
             flushModelDraft();
           }
@@ -393,6 +502,7 @@ export function LiveCallPanel({
 
           if (msg.audio && outputCtxRef.current) {
             const ctx = outputCtxRef.current;
+            if (ctx.state === 'suspended') void ctx.resume();
             const buffer = base64Pcm24ToAudioBuffer(ctx, msg.audio);
             const src = ctx.createBufferSource();
             src.buffer = buffer;
@@ -401,7 +511,7 @@ export function LiveCallPanel({
             src.start(startAt);
             nextStartTimeRef.current = startAt + buffer.duration;
             activeSourcesRef.current.add(src);
-            setIsSpeaking(true);
+            if (activeSourcesRef.current.size === 1) setIsSpeaking(true);
             src.onended = () => {
               activeSourcesRef.current.delete(src);
               if (activeSourcesRef.current.size === 0) setIsSpeaking(false);

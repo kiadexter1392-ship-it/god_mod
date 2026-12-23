@@ -1,4 +1,5 @@
 import { WORLD_RADIUS, getLocationById } from './config.ts';
+import { dampAngle } from './locomotion.ts';
 import type {
   CapturedPhoto,
   InventoryItem,
@@ -123,7 +124,8 @@ export function stepResidentMovement(
     const nz = dz / dist;
     const x = clamp(resident.x + nx * step, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
     const z = clamp(resident.z + nz * step, -WORLD_RADIUS + 4, WORLD_RADIUS - 4);
-    const heading = Math.atan2(nx, nz);
+    const desiredHeading = Math.atan2(nx, nz);
+    const heading = dampAngle(resident.heading, desiredHeading, 10, dtSeconds);
     return {
       ...resident,
       x,

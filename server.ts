@@ -3,7 +3,16 @@ import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { GoogleGenAI, Modality, Type, type FunctionDeclaration, type LiveServerMessage } from '@google/genai';
+import {
+  EndSensitivity,
+  GoogleGenAI,
+  Modality,
+  StartSensitivity,
+  ThinkingLevel,
+  Type,
+  type FunctionDeclaration,
+  type LiveServerMessage,
+} from '@google/genai';
 import { WebSocketServer } from 'ws';
 import { createServer as createViteServer } from 'vite';
 
@@ -1088,7 +1097,7 @@ ${existingNames ? `نام‌های فعلی (تکرار نکن): ${existingNames
   const server = http.createServer(app);
 
   // Real-time In-Character Voice Conversations (gemini-4-live via Live API WebSocket)
-  const wss = new WebSocketServer({ server, path: '/api/live' });
+  const wss = new WebSocketServer({ server, path: '/api/live', perMessageDeflate: false });
   wss.on('connection', (clientWs) => {
     if (!process.env.GEMINI_API_KEY) {
       clientWs.send(JSON.stringify({ error: 'کلید API در Settings > Secrets تعریف نشده است.' }));
@@ -1132,17 +1141,17 @@ ${existingNames ? `نام‌های فعلی (تکرار نکن): ${existingNames
 
       const memories = Array.isArray(init.memories)
         ? init.memories
-            .slice(-8)
-            .map((m) => sanitizeText(m, 200))
+            .slice(-4)
+            .map((m) => sanitizeText(m, 140))
             .filter(Boolean)
         : [];
       const recentChat = Array.isArray(init.recentChat)
         ? init.recentChat
-            .slice(-8)
+            .slice(-4)
             .map((c) => {
               const obj = c as Record<string, unknown>;
               const s = sanitizeText(obj?.speaker, 40);
-              const t = sanitizeText(obj?.text, 220);
+              const t = sanitizeText(obj?.text, 140);
               return s && t ? `${s}: ${t}` : '';
             })
             .filter(Boolean)
@@ -1215,6 +1224,15 @@ ${memories.length > 0 ? `خاطره‌های اخیر تو:\n- ${memories.join('
             responseModalities: [Modality.AUDIO],
             speechConfig: {
               voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+            },
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                prefixPaddingMs: 120,
+                silenceDurationMs: 260,
+              },
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
