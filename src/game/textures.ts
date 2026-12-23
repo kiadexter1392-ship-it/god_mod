@@ -289,10 +289,10 @@ function createGarageSignTexture(): THREE.CanvasTexture {
   ctx.lineWidth = 10;
   ctx.strokeRect(8, 8, 496, 112);
   ctx.fillStyle = '#fff2cf';
-  ctx.font = 'bold 50px Georgia, serif';
+  ctx.font = 'bold 46px Vazirmatn, Tahoma, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('PLOW SHOP', 256, 66);
+  ctx.fillText('گاراژ برف‌روبی', 256, 68);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;

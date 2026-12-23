@@ -268,35 +268,35 @@ export const PARKED_CARS = [
 export const UPGRADE_DEFS: UpgradeDef[] = [
   {
     key: 'bladeWidth',
-    label: 'Plow Blade',
-    shortEffect: 'Wider clearing swath',
+    label: 'تیغه برف‌روب',
+    shortEffect: 'پهنای بیشتر برای پاک‌سازی',
     maxLevel: 5,
     costs: [60, 140, 260, 420],
-    statLabel: (lv) => `${(3.6 + (lv - 1) * 0.8).toFixed(1)}m`,
+    statLabel: (lv) => `${(3.6 + (lv - 1) * 0.8).toFixed(1)} متر`,
   },
   {
     key: 'enginePower',
-    label: 'Turbo Engine',
-    shortEffect: 'Faster speed & torque',
+    label: 'موتور توربو',
+    shortEffect: 'سرعت و قدرت بیشتر',
     maxLevel: 5,
     costs: [55, 130, 240, 390],
-    statLabel: (lv) => `${Math.round(14 + (lv - 1) * 2.2)} m/s`,
+    statLabel: (lv) => `${Math.round(14 + (lv - 1) * 2.2)} متر/ثانیه`,
   },
   {
     key: 'driftTires',
-    label: 'Drift Tires',
-    shortEffect: 'Higher drift multiplier',
+    label: 'لاستیک دریفت',
+    shortEffect: 'ضریب بالاتر دریفت',
     maxLevel: 5,
     costs: [75, 165, 290, 460],
-    statLabel: (lv) => `x${4 + lv + (lv === 5 ? 1 : 0)} max`,
+    statLabel: (lv) => `حداکثر x${4 + lv + (lv === 5 ? 1 : 0)}`,
   },
   {
     key: 'saltSpreader',
-    label: 'Brass Spreader',
-    shortEffect: 'More coins & combo time',
+    label: 'نمک‌پاش برنجی',
+    shortEffect: 'سکه بیشتر و زمان کمبو طولانی‌تر',
     maxLevel: 5,
     costs: [85, 185, 320, 500],
-    statLabel: (lv) => `+${(lv - 1) * 25}% coins`,
+    statLabel: (lv) => `+${(lv - 1) * 25}% سکه`,
   },
 ];
 
@@ -311,7 +311,7 @@ export const UPGRADE_MAP: Record<UpgradeKey, UpgradeDef> = UPGRADE_DEFS.reduce(
 export const STORMS: StormConfig[] = [
   {
     level: 1,
-    name: 'Powder Flurry',
+    name: 'بارش سبک',
     durationSec: 120,
     targetPercent: 55,
     snowDepth: 0.78,
@@ -321,7 +321,7 @@ export const STORMS: StormConfig[] = [
   },
   {
     level: 2,
-    name: 'Alpine Squall',
+    name: 'کولاک کوهستان',
     durationSec: 135,
     targetPercent: 68,
     snowDepth: 0.96,
@@ -331,7 +331,7 @@ export const STORMS: StormConfig[] = [
   },
   {
     level: 3,
-    name: 'Pinecrest Blizzard',
+    name: 'بوران کاجستان',
     durationSec: 150,
     targetPercent: 78,
     snowDepth: 1.15,

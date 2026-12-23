@@ -343,7 +343,7 @@ export class SnowplowEngine {
     this.hitstopTimer = 0;
     this.shakeTrauma = 0;
     if (stormLevel > 1) {
-      this.pushToast(`Storm ${stormLevel}: ${getStormConfig(stormLevel).name}`, 'storm');
+      this.pushToast(`طوفان ${stormLevel}: ${getStormConfig(stormLevel).name}`, 'storm');
     }
     this.syncBodyState('playing');
     (document.activeElement as HTMLElement | null)?.blur?.();
@@ -415,7 +415,7 @@ export class SnowplowEngine {
       this.truckRig.setBladeWidth(getBladeWidth(this.sim.upgrades.bladeWidth));
       this.audio.playUpgrade();
       this.spawnBurst(this.sim.truck.x, 1.4, this.sim.truck.z, 14, 'gold');
-      this.pushToast('Upgrade installed!', 'upgrade');
+      this.pushToast('ارتقا نصب شد!', 'upgrade');
       this.pushHud();
     }
     return ok;
@@ -1031,14 +1031,14 @@ export class SnowplowEngine {
         this.hitstopTimer = 0.032;
         this.shakeTrauma = Math.min(1, this.shakeTrauma + 0.35);
         this.spawnBurst(ev.driftBurstHit.x, 0.9, ev.driftBurstHit.z, 16, 'snow');
-        this.pushToast(`Deep Drift +$${ev.driftBurstHit.coins}`, 'bonus');
+        this.pushToast(`توده برف +$${ev.driftBurstHit.coins}`, 'bonus');
         this.pushHud();
       }
 
       if (ev.driftBanked) {
         this.audio.playComboBank(ev.driftBanked.combo);
         this.spawnBurst(ev.driftBanked.x, 1.4, ev.driftBanked.z, 12, 'gold');
-        this.pushToast(`Drift x${ev.driftBanked.combo}  +$${ev.driftBanked.coins}`, 'combo');
+        this.pushToast(`دریفت x${ev.driftBanked.combo}  +$${ev.driftBanked.coins}`, 'combo');
         this.pushHud();
       }
 

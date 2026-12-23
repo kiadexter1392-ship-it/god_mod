@@ -1,0 +1,135 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile storing identity metadata isolated from public paths.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the profile owner."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "User display name from Google Sign-In."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Verified Google email address (PII, owner-only access)."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional avatar URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest profile update."
+        }
+      },
+      "required": ["ownerId", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "WorldSnapshot": {
+      "title": "WorldSnapshot",
+      "description": "Full saved living-world state for cross-device cloud sync using native Firestore maps and lists.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user owning this world save."
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "description": "Data format version for forward-compatible restores."
+        },
+        "townName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Display name of the town."
+        },
+        "day": {
+          "type": "integer",
+          "description": "Current simulation day (>= 1)."
+        },
+        "timeMinutes": {
+          "type": "number",
+          "description": "Current minute of day in [0, 1440)."
+        },
+        "residentCount": {
+          "type": "integer",
+          "description": "Number of residents stored in this snapshot (0..30)."
+        },
+        "settings": {
+          "type": "object",
+          "description": "World environment settings map (weather, season, gravity, speed, temperature)."
+        },
+        "player": {
+          "type": "object",
+          "description": "Player avatar appearance, name, bio, and world coordinates."
+        },
+        "recentEvents": {
+          "type": "array",
+          "description": "Bounded list (<= 10) of recent town event summaries."
+        },
+        "residents": {
+          "type": "array",
+          "description": "Bounded list (<= 30) of resident objects including memories, relations, and chat history."
+        },
+        "logs": {
+          "type": "array",
+          "description": "Bounded list (<= 60) of recent world event logs."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial cloud save."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest cloud sync."
+        }
+      },
+      "required": [
+        "ownerId",
+        "schemaVersion",
+        "townName",
+        "day",
+        "timeMinutes",
+        "residentCount",
+        "settings",
+        "player",
+        "recentEvents",
+        "residents",
+        "logs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/private/profile": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only private profile document isolating PII email and identity metadata."
+    },
+    "/users/{userId}/worlds/{worldId}": {
+      "schema": { "$ref": "#/entities/WorldSnapshot" },
+      "description": "Owner-only saved living world snapshots for automatic cross-device sync."
+    }
+  }
+}

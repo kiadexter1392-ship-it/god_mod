@@ -1,0 +1,150 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isStringBounded(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validation blueprint: UserProfile (no existing()/diff() calls)
+    function isValidUserProfile(data, userId) {
+      return data is map &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isStringBounded(data.displayName, 0, 100) &&
+        isStringBounded(data.email, 3, 160) &&
+        (!('photoURL' in data) || isStringBounded(data.photoURL, 0, 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: WorldSnapshot (no existing()/diff() calls)
+    function isValidWorldSnapshot(data, userId) {
+      return data is map &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.schemaVersion is int &&
+        data.schemaVersion >= 1 &&
+        data.schemaVersion <= 10 &&
+        isStringBounded(data.townName, 1, 60) &&
+        data.day is int &&
+        data.day >= 1 &&
+        data.day <= 100000 &&
+        (data.timeMinutes is int || data.timeMinutes is float) &&
+        data.timeMinutes >= 0 &&
+        data.timeMinutes < 1440 &&
+        data.residentCount is int &&
+        data.residentCount >= 0 &&
+        data.residentCount <= 30 &&
+        data.settings is map &&
+        data.settings.size() <= 20 &&
+        data.player is map &&
+        data.player.size() <= 20 &&
+        data.recentEvents is list &&
+        data.recentEvents.size() <= 10 &&
+        (data.recentEvents.size() == 0 || (data.recentEvents[0] is string && data.recentEvents[0].size() <= 400)) &&
+        data.residents is list &&
+        data.residents.size() <= 30 &&
+        (data.residents.size() == 0 || data.residents[0] is map) &&
+        data.residents.size() == data.residentCount &&
+        data.logs is list &&
+        data.logs.size() <= 60 &&
+        (data.logs.size() == 0 || data.logs[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Private PII-isolated user profile: /users/{userId}/private/profile
+    match /users/{userId}/private/profile {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId) &&
+        isVerifiedOwner(userId) &&
+        incoming().keys().hasAll(['ownerId', 'displayName', 'email', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['ownerId', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt']) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId) &&
+        isVerifiedOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']);
+
+      allow delete: if isValidId(userId) && isVerifiedOwner(userId);
+    }
+
+    // Saved living-world snapshots: /users/{userId}/worlds/{worldId}
+    match /users/{userId}/worlds/{worldId} {
+      allow get: if isValidId(userId) && isValidId(worldId) && isVerifiedOwner(userId);
+      allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isValidId(userId) &&
+        isValidId(worldId) &&
+        isVerifiedOwner(userId) &&
+        incoming().keys().hasAll([
+          'ownerId', 'schemaVersion', 'townName', 'day', 'timeMinutes',
+          'residentCount', 'settings', 'player', 'recentEvents',
+          'residents', 'logs', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'ownerId', 'schemaVersion', 'townName', 'day', 'timeMinutes',
+          'residentCount', 'settings', 'player', 'recentEvents',
+          'residents', 'logs', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidWorldSnapshot(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId) &&
+        isValidId(worldId) &&
+        isVerifiedOwner(userId) &&
+        isValidWorldSnapshot(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'schemaVersion', 'townName', 'day', 'timeMinutes', 'residentCount',
+            'settings', 'player', 'recentEvents', 'residents', 'logs', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isValidId(userId) && isValidId(worldId) && isVerifiedOwner(userId);
+    }
+  }
+}
